@@ -1,0 +1,6 @@
+# Keep this comment.
+name="bcheck"
+version="0.1.0"
+
+[package]
+edition="2021"

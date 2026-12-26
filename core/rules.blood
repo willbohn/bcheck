@@ -1,0 +1,24 @@
+/// Shared lint-rule registry for SARIF metadata and CLI dispatch.
+namespace bcheck.rules
+
+priv fn meta(id: str, name: str, short_description: str, default_severity: bcheck.diag.Severity) -> bcheck.diag.RuleMeta {
+    bcheck.diag.RuleMeta {
+        id: id.clone(),
+        name: name.clone(),
+        short_description: short_description.clone(),
+        help_uri: "",
+        default_severity,
+    }
+}
+
+/// Every rule `bcheck` can emit, in stable id order.
+pub fn all_rules() -> Vec<bcheck.diag.RuleMeta> {
+    [
+        meta("json.duplicate-key", "JsonDuplicateKey", "Duplicate keys in a JSON object", .Error),
+        meta("json.format", "JsonFormat", "JSON differs from canonical pretty-printed form", .Warning),
+        meta("json.syntax", "JsonSyntax", "JSON syntax error", .Error),
+        meta("toml.format", "TomlFormat", "TOML differs from canonical formatted form", .Warning),
+        meta("toml.syntax", "TomlSyntax", "TOML syntax error", .Error),
+        meta("toml.trailing-whitespace", "TomlTrailingWhitespace", "Trailing spaces or tabs", .Warning),
+    ]
+}

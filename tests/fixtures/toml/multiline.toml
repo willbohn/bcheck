@@ -1,0 +1,10 @@
+# Trailing spaces inside multiline strings are string content.
+basic = """
+hello   
+world
+"""
+literal = '''
+keep	tabs
+inside
+'''
+ok = "done"

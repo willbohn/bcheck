@@ -69,10 +69,37 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-/// Identity formatter until per-format printers land.
-priv fn format_source(_format: bcheck.walk.Format, text: str) -> str {
-    let edits: Vec<bcheck.diag.TextEdit> = []
-    bcheck.fix.apply(text, edits) ?? text.clone()
+priv fn parse_error(path: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bcheck: $path: $message")
+    1
+}
+
+priv fn check_file(found: bcheck.walk.Found, text: str) -> Vec<bcheck.diag.Diagnostic> {
+    match found.format {
+        .Json => bcheck.json.check(found.path, text),
+        .Toml => bcheck.toml_fmt.check(found.path, text),
+        .Yaml | .GitHubActions | .Markdown | .Dockerfile => [],
+    }
+}
+
+priv struct FormatError {
+    priv message: str
+}
+
+priv fn format_file(format: bcheck.walk.Format, text: str) -> str fails { FormatError } {
+    match format {
+        .Json => {
+            try { bcheck.json.format(text)? } catch {
+                bad => fail FormatError { message: bad.format() },
+            }
+        },
+        .Toml => {
+            try { bcheck.toml_fmt.format(text)? } catch {
+                err => fail FormatError { message: err.msg.clone() },
+            }
+        },
+        .Yaml | .GitHubActions | .Markdown | .Dockerfile => text.clone(),
+    }
 }
 
 priv fn run_check(format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -86,20 +113,19 @@ priv fn run_check(format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, s
     if missing_roots(roots) is .Some(path) { return io_error(path) }
     let scanned = scan(roots, cfg)
     if scanned.errors.len() > 0 { return io_error(scanned.errors[0].clone()) }
+    let diags: Vec<bcheck.diag.Diagnostic> = []
     for found in scanned.files {
         let text = try { read_file(found.path)? } catch {
             std.sys.IoError { .. } => return io_error(found.path),
             std.Malformed { .. } => return usage("bcheck: ${found.path}: not valid UTF-8"),
         }
-        let _ = bcheck.diag.Span.from_source(text, 0, text.len())
+        diags.append_move(check_file(found, text))
     }
-    let diags: Vec<bcheck.diag.Diagnostic> = []
     let kept = cfg.keep(move diags)
     bcheck.diag.sort(mut kept)
     let out = match format {
         .Sarif => {
-            let registry: Vec<bcheck.diag.RuleMeta> = []
-            let text = bcheck.sarif.encode(VERSION, kept, registry)
+            let text = bcheck.sarif.encode(VERSION, kept, bcheck.rules.all_rules())
             text.push("\n")
             text
         },
@@ -138,19 +164,30 @@ priv fn run_fmt(check: bool, write: bool, diff: bool, paths: Vec<str>) -> u8 nee
     let scanned = scan(roots, cfg)
     if scanned.errors.len() > 0 { return io_error(scanned.errors[0].clone()) }
     let changed = false
+    let failed = false
     let printed = ""
     for found in scanned.files {
         let before = try { read_file(found.path)? } catch {
             std.sys.IoError { .. } => return io_error(found.path),
             std.Malformed { .. } => return usage("bcheck: ${found.path}: not valid UTF-8"),
         }
-        let after = format_source(found.format, before)
+        let after = try { format_file(found.format, before)? } catch {
+            FormatError { message } => {
+                parse_error(found.path, message)
+                failed = true
+                continue
+            },
+        }
         if after == before { continue }
+        let edits: Vec<bcheck.diag.TextEdit> = [
+            bcheck.diag.TextEdit { start: 0, end: before.len(), replacement: after.clone() },
+        ]
+        let rewritten = bcheck.fix.apply(before, edits) ?? after
         changed = true
         if diff {
-            printed.push(bcheck.fix.unified_diff(found.path, before, after))
+            printed.push(bcheck.fix.unified_diff(found.path, before, rewritten))
         } else if write || (!check && !diff) {
-            try { std.sys.write_text(found.path, after)? } catch {
+            try { std.sys.Fs.write_atomic(found.path, rewritten)? } catch {
                 std.sys.IoError { .. } => return io_error(found.path),
             }
         }
@@ -159,7 +196,7 @@ priv fn run_fmt(check: bool, write: bool, diff: bool, paths: Vec<str>) -> u8 nee
         let written = write_stdout(printed)
         if written != 0 { return written }
     }
-    if check && changed { 1 } else { 0 }
+    if failed || ((check || diff) && changed) { 1 } else { 0 }
 }
 
 /// Run `bcheck` with an explicit argument list (`std.os.args()` form).

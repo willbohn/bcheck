@@ -1,0 +1,9 @@
+# Package metadata for a binary crate.
+[package]
+name = "bcheck"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Keep comments next to the keys they describe.
+toml = "0.8"

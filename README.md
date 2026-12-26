@@ -4,7 +4,7 @@ Single-binary formatter and linter for YAML, TOML, JSON, Markdown, GitHub Action
 
 ## Status
 
-v0.1 is in progress. This tree has the CLI, file discovery, diagnostics, SARIF output, config loading, and the edit/diff core. Per-format parsers, formatters, and lint rules land in later releases. `bcheck check` currently walks matching files and reports no findings. `bcheck fmt` currently leaves file contents unchanged.
+v0.1 is in progress. JSON and TOML formatters, validators, and lint rules are implemented. YAML, Markdown, GitHub Actions, and Dockerfiles are discovered but not yet checked or rewritten.
 
 ## Install
 

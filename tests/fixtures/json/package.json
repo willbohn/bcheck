@@ -1,0 +1,7 @@
+{
+  "name": "bcheck",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Single-binary formatter and linter",
+  "license": "MIT"
+}
