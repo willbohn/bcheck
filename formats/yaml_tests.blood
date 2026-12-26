@@ -1,0 +1,139 @@
+namespace bcheck.yaml_fmt
+
+fn ids(diags: Vec<bcheck.diag.Diagnostic>) -> Vec<str> {
+    [d.rule_id.clone() for d in diags]
+}
+
+fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+test "syntax and undefined alias report yaml.syntax with parser coordinates" {
+    let src = "name: [unterminated\n"
+    let diags = check("bad.yml", src)
+    assert diags.len() >= 1
+    assert diags[0].rule_id == "yaml.syntax"
+    let err = try {
+        let _ = parse(src)?
+        yaml.Error { kind: .Syntax, line: 0, col: 0, offset: 0, msg: "" }
+    } catch {
+        e => e,
+    }
+    assert diags[0].span.line == err.line
+    assert diags[0].span.col == err.col
+    assert diags[0].span.start == err.offset
+    assert diags[0].message == err.msg
+    let alias = check("alias.yml", "value: *missing\n")
+    assert ids(alias).contains("yaml.syntax")
+    assert !ids(alias).contains("yaml.duplicate-key")
+}
+
+test "duplicate keys are distinguished from generic syntax errors" {
+    let src = "name: first\nname: second\n"
+    let diags = check("dup.yml", src)
+    let dups = diags.filter({ d => d.rule_id == "yaml.duplicate-key" })
+    assert dups.len() == 1
+    assert dups[0].span.line == 2
+    assert dups[0].span.col == 1
+    assert !ids(diags).contains("yaml.syntax")
+}
+
+test "tab indentation is reported as yaml.tab-indent" {
+    let src = "root:\n\tchild: 1\n"
+    let diags = check("tab.yml", src)
+    let tabs = diags.filter({ d => d.rule_id == "yaml.tab-indent" })
+    assert tabs.len() >= 1
+    assert tabs[0].span.line == 2
+    assert !ids(diags).contains("yaml.syntax")
+}
+
+test "truthy plain scalars warn and quoted values stay quiet" {
+    let src = "flag: yes\nenabled: NO\nquoted: \"yes\"\nyesterday: 1\n"
+    let diags = check("t.yml", src)
+    let truthy = diags.filter({ d => d.rule_id == "yaml.truthy" })
+    assert truthy.len() == 2
+    assert truthy[0].span.line == 1
+    assert truthy[1].span.line == 2
+    let keys = check("k.yml", "on: 1\noff: 2\n")
+    assert ids(keys).contains("yaml.truthy")
+}
+
+test "workflow top-level on is not a truthy false positive" {
+    let src = "on: push\nflag: yes\nnested:\n  on: 1\n"
+    let plain = check("plain.yml", src)
+    let plain_truthy = plain.filter({ d => d.rule_id == "yaml.truthy" })
+    assert plain_truthy.len() == 3
+    let workflow = check_with("wf.yml", src, true)
+    let wf_truthy = workflow.filter({ d => d.rule_id == "yaml.truthy" })
+    assert wf_truthy.len() == 2
+    assert wf_truthy[0].message.contains("yes")
+    assert wf_truthy[1].message.contains("on")
+}
+
+test "trailing whitespace handles lf, crlf, and block scalars" {
+    let src = "name: bcheck  \nok: true\n"
+    let diags = check("t.yml", src).filter({ d => d.rule_id == "yaml.trailing-whitespace" })
+    assert diags.len() == 1
+    assert diags[0].span.line == 1
+    let crlf = "name: bcheck  \r\nok: true\r\n"
+    let crlf_diags = check("c.yml", crlf).filter({ d => d.rule_id == "yaml.trailing-whitespace" })
+    assert crlf_diags.len() == 1
+    assert crlf_diags[0].span.start == 12
+    assert crlf_diags[0].span.end == 14
+    let clean = "name: bcheck\r\nok: true\r\n"
+    assert !ids(check("clean.yml", clean)).contains("yaml.trailing-whitespace")
+    let block = "notes: |\n  keep trailing  \nnext: 1\n"
+    assert !ids(check("b.yml", block)).contains("yaml.trailing-whitespace")
+}
+
+test "formatter preserves comments, strips trailing space, and is idempotent" {
+    let src = "# keep\nname: bcheck  \n"
+    let once = format(src)?
+    assert once.contains("# keep")
+    assert once == "# keep\nname: bcheck\n"
+    let twice = format(once)?
+    assert twice == once
+    let missing = format("name: bcheck")?
+    assert missing == "name: bcheck\n"
+    let block = "notes: |\n  keep  \n"
+    let kept = format(block)?
+    assert kept.contains("keep  ")
+    assert format(kept)? == kept
+}
+
+test "format warning is emitted only when syntax passes" {
+    let bad = check("bad.yml", "name: [unterminated\n")
+    assert !ids(bad).contains("yaml.format")
+    let ugly = check("ugly.yml", "name: bcheck  \n")
+    assert ids(ugly).contains("yaml.format")
+    assert ids(ugly).contains("yaml.trailing-whitespace")
+    let pretty = format("# keep\nname: bcheck\n")?
+    assert check("ok.yml", pretty).len() == 0
+}
+
+test "repo yaml fixtures cover clean and failing cases" {
+    provide { std.sys.Host } {
+        let clean = read_fixture("tests/fixtures/yaml/clean.yml")?
+        assert check("tests/fixtures/yaml/clean.yml", clean).len() == 0
+        let syntax = read_fixture("tests/fixtures/yaml/syntax.yml")?
+        assert ids(check("tests/fixtures/yaml/syntax.yml", syntax)).contains("yaml.syntax")
+        let dup = read_fixture("tests/fixtures/yaml/duplicate-key.yml")?
+        assert ids(check("tests/fixtures/yaml/duplicate-key.yml", dup)).contains("yaml.duplicate-key")
+        let tab = read_fixture("tests/fixtures/yaml/tab-indent.yml")?
+        assert ids(check("tests/fixtures/yaml/tab-indent.yml", tab)).contains("yaml.tab-indent")
+        let truthy = read_fixture("tests/fixtures/yaml/truthy.yml")?
+        assert ids(check("tests/fixtures/yaml/truthy.yml", truthy)).contains("yaml.truthy")
+        let trail = read_fixture("tests/fixtures/yaml/trailing-whitespace.yml")?
+        assert ids(check("tests/fixtures/yaml/trailing-whitespace.yml", trail)).contains("yaml.trailing-whitespace")
+        let ugly = read_fixture("tests/fixtures/yaml/unformatted.yml")?
+        let ugly_diags = check("tests/fixtures/yaml/unformatted.yml", ugly)
+        assert ids(ugly_diags).contains("yaml.format")
+        let formatted = format(ugly)?
+        assert formatted.contains("# keep this comment")
+        assert format(formatted)? == formatted
+        let comments = read_fixture("tests/fixtures/yaml/comments.yml")?
+        assert check("tests/fixtures/yaml/comments.yml", comments).len() == 0
+        let alias = read_fixture("tests/fixtures/yaml/undefined-alias.yml")?
+        assert ids(check("tests/fixtures/yaml/undefined-alias.yml", alias)).contains("yaml.syntax")
+    }
+}

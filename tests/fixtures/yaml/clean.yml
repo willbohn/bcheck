@@ -1,0 +1,7 @@
+# Application settings
+name: bcheck
+count: 2
+enabled: true
+notes: |
+  keep trailing spaces in this block  
+  and this line

@@ -14,11 +14,23 @@ priv fn meta(id: str, name: str, short_description: str, default_severity: bchec
 /// Every rule `bcheck` can emit, in stable id order.
 pub fn all_rules() -> Vec<bcheck.diag.RuleMeta> {
     [
+        meta("gha.deprecated-command", "GhaDeprecatedCommand", "Deprecated workflow command in a run script", .Warning),
+        meta("gha.invalid-needs", "GhaInvalidNeeds", "Job needs an unknown job or forms a cycle", .Error),
+        meta("gha.missing-permissions", "GhaMissingPermissions", "Workflow or jobs omit a permissions block", .Warning),
+        meta("gha.pull-request-target-checkout", "GhaPullRequestTargetCheckout", "pull_request_target checks out untrusted PR head", .Error),
+        meta("gha.script-injection", "GhaScriptInjection", "run script interpolates untrusted github.event input", .Error),
+        meta("gha.unpinned-action", "GhaUnpinnedAction", "Third-party action is not pinned to a commit SHA", .Warning),
         meta("json.duplicate-key", "JsonDuplicateKey", "Duplicate keys in a JSON object", .Error),
         meta("json.format", "JsonFormat", "JSON differs from canonical pretty-printed form", .Warning),
         meta("json.syntax", "JsonSyntax", "JSON syntax error", .Error),
         meta("toml.format", "TomlFormat", "TOML differs from canonical formatted form", .Warning),
         meta("toml.syntax", "TomlSyntax", "TOML syntax error", .Error),
         meta("toml.trailing-whitespace", "TomlTrailingWhitespace", "Trailing spaces or tabs", .Warning),
+        meta("yaml.duplicate-key", "YamlDuplicateKey", "Duplicate keys in a YAML mapping", .Error),
+        meta("yaml.format", "YamlFormat", "YAML differs from formatted form", .Warning),
+        meta("yaml.syntax", "YamlSyntax", "YAML syntax error", .Error),
+        meta("yaml.tab-indent", "YamlTabIndent", "Tab character used for indentation", .Error),
+        meta("yaml.trailing-whitespace", "YamlTrailingWhitespace", "Trailing spaces or tabs", .Warning),
+        meta("yaml.truthy", "YamlTruthy", "Unquoted YAML 1.1 truthy plain scalar", .Warning),
     ]
 }

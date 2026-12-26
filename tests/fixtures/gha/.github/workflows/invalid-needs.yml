@@ -1,0 +1,23 @@
+name: needs
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    needs: missing
+    steps:
+      - run: echo "build"
+  test:
+    runs-on: ubuntu-24.04
+    needs: [lint]
+    steps:
+      - run: echo "test"
+  lint:
+    runs-on: ubuntu-24.04
+    needs: [test]
+    steps:
+      - run: echo "lint"

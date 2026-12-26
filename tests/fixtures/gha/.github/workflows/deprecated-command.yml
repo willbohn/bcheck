@@ -1,0 +1,12 @@
+name: deprecated
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "::set-output name=result::ok"
