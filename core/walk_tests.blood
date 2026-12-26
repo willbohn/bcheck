@@ -1,0 +1,72 @@
+namespace bcheck.walk
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+test "classify routes all six formats" {
+    assert classify("config.yml") is .Some(.Yaml)
+    assert classify("config.yaml") is .Some(.Yaml)
+    assert classify(".github/workflows/ci.yml") is .Some(.GitHubActions)
+    assert classify("repo/.github/workflows/ci.yaml") is .Some(.GitHubActions)
+    assert classify(".github/actions/setup/action.yml") is .Some(.GitHubActions)
+    assert classify("Cargo.toml") is .Some(.Toml)
+    assert classify("data.json") is .Some(.Json)
+    assert classify("README.md") is .Some(.Markdown)
+    assert classify("notes.markdown") is .Some(.Markdown)
+    assert classify("Dockerfile") is .Some(.Dockerfile)
+    assert classify("Dockerfile.dev") is .Some(.Dockerfile)
+    assert classify("web.Dockerfile") is .Some(.Dockerfile)
+    assert classify("main.blood") is .None
+}
+
+test "discover respects gitignore, includes .github, skips .git" {
+    provide { std.sys.Host } {
+    let t = std.test.TempDir.with_prefix("bcheck-walk")?
+    defer std.test.TempDir.close_quiet(move t)
+    let root = t.path()
+    std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, ".github/workflows"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, ".github/actions/setup"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+    write_file(std.path.join(root, ".gitignore"), "ignored.yml\n")?
+    write_file(std.path.join(root, "keep.yml"), "a: 1\n")?
+    write_file(std.path.join(root, "ignored.yml"), "a: 2\n")?
+    write_file(std.path.join(root, "src/app.json"), "{}\n")?
+    write_file(std.path.join(root, ".github/workflows/ci.yml"), "name: ci\n")?
+    write_file(std.path.join(root, ".github/actions/setup/action.yml"), "name: setup\n")?
+    write_file(std.path.join(root, ".git/config"), "[core]\n")?
+    write_file(std.path.join(root, "Dockerfile"), "FROM scratch\n")?
+    write_file(std.path.join(root, "README.md"), "# hi\n")?
+    write_file(std.path.join(root, "pkg.toml"), "a = 1\n")?
+    let scan = discover([root.clone()], [])
+    assert scan.errors.len() == 0
+    let paths = [f.path.clone() for f in scan.files]
+    let joined = std.text.join(paths, "\n")
+    assert joined.contains("keep.yml")
+    assert !joined.contains("ignored.yml")
+    assert joined.contains(".github/workflows/ci.yml")
+    assert joined.contains(".github/actions/setup/action.yml")
+    assert !joined.contains(".git/config")
+    assert joined.contains("Dockerfile")
+    assert joined.contains("README.md")
+    assert joined.contains("pkg.toml")
+    assert joined.contains("src/app.json")
+    for i in 1..scan.files.len() {
+        assert std.text.cmp(scan.files[i - 1].path, scan.files[i].path) is .Less | .Equal
+    }
+    }
+}
+
+test "discover applies exclude globs" {
+    provide { std.sys.Host } {
+    let t = std.test.TempDir.with_prefix("bcheck-exclude")?
+    defer std.test.TempDir.close_quiet(move t)
+    let root = t.path()
+    write_file(std.path.join(root, "keep.yml"), "a: 1\n")?
+    write_file(std.path.join(root, "skip.yml"), "a: 2\n")?
+    let scan = discover([root.clone()], ["skip.yml"])
+    assert scan.files.len() == 1
+    assert scan.files[0].path.ends_with("keep.yml")
+    }
+}

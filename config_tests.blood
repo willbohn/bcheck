@@ -1,0 +1,66 @@
+namespace bcheck
+
+test "missing config uses defaults" {
+    provide { std.sys.Host } {
+    let cfg = Config.load("definitely-missing-bcheck.toml")?
+    assert cfg.exclude.len() == 0
+    assert cfg.disable.len() == 0
+    }
+}
+
+test "parse exclude and disable lists" {
+    let cfg = Config.parse("exclude = [\"vendor/**\"]\ndisable = [\"yaml.x\"]\n", ".bcheck.toml")?
+    assert cfg.exclude.len() == 1 && cfg.exclude[0] == "vendor/**"
+    assert cfg.disable.len() == 1 && cfg.disable[0] == "yaml.x"
+}
+
+test "wrong-typed exclude and disable fail" {
+    let exclude_failed = try {
+        let _ = Config.parse("exclude = \"vendor/**\"\n", ".bcheck.toml")?
+        false
+    } catch {
+        ConfigError.Type { key, .. } => key == "exclude",
+        ConfigError.Io { .. } => false,
+        ConfigError.Parse { .. } => false,
+    }
+    assert exclude_failed
+    let disable_failed = try {
+        let _ = Config.parse("disable = \"yaml.x\"\n", ".bcheck.toml")?
+        false
+    } catch {
+        ConfigError.Type { key, .. } => key == "disable",
+        ConfigError.Io { .. } => false,
+        ConfigError.Parse { .. } => false,
+    }
+    assert disable_failed
+}
+
+test "check table without disable keeps top-level disable" {
+    let cfg = Config.parse("disable = [\"yaml.x\"]\n[check]\nfoo = 1\n", ".bcheck.toml")?
+    assert cfg.disable.len() == 1 && cfg.disable[0] == "yaml.x"
+}
+
+test "disabled rule ids are dropped" {
+    let cfg = Config { exclude: [], disable: ["yaml.x"] }
+    let diags: Vec<bcheck.diag.Diagnostic> = [
+        bcheck.diag.Diagnostic {
+            file: "a.yml",
+            rule_id: "yaml.x",
+            severity: .Error,
+            span: bcheck.diag.Span.from_source("a", 0, 1),
+            message: "x",
+            fix: .None,
+        },
+        bcheck.diag.Diagnostic {
+            file: "a.yml",
+            rule_id: "yaml.y",
+            severity: .Warning,
+            span: bcheck.diag.Span.from_source("a", 0, 1),
+            message: "y",
+            fix: .None,
+        },
+    ]
+    let kept = cfg.keep(move diags)
+    assert kept.len() == 1
+    assert kept[0].rule_id == "yaml.y"
+}

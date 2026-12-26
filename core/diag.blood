@@ -1,0 +1,174 @@
+/// Diagnostics, source spans, and text/JSON renderers.
+namespace bcheck.diag
+
+/// Finding severity.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Severity {
+    Error
+    Warning
+    Note
+}
+
+/// A half-open byte range plus 1-based line/column coordinates in the UTF-8 source.
+@derive(Copy, Eq, std.Json)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub line: u64
+    pub col: u64
+    pub end_line: u64
+    pub end_col: u64
+}
+
+/// One replacement over `[start, end)`.
+@derive(Eq, std.Json)
+pub struct TextEdit {
+    pub start: u64
+    pub end: u64
+    pub replacement: str
+}
+
+/// Static metadata for a lint rule.
+@derive(Eq)
+pub struct RuleMeta {
+    pub id: str
+    pub name: str
+    pub short_description: str
+    pub help_uri: str
+    pub default_severity: Severity
+}
+
+/// One finding in one file.
+@derive(Eq, std.Json)
+pub struct Diagnostic {
+    pub file: str
+    pub rule_id: str
+    pub severity: Severity
+    pub span: Span
+    pub message: str
+    @std.Json(omit_empty)
+    pub fix: Option<TextEdit>
+}
+
+/// Output format for `bcheck check`.
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Tty
+    Compact
+    Json
+    Sarif
+}
+
+/// Lowercase severity label used by compact and JSON output.
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+        .Note => "note",
+    }
+}
+
+/// Parse a `--format` value.
+pub fn OutputFormat.parse(name: str) -> Option<OutputFormat> {
+    if name == "tty" { return .Some(.Tty) }
+    if name == "compact" { return .Some(.Compact) }
+    if name == "json" { return .Some(.Json) }
+    if name == "sarif" { return .Some(.Sarif) }
+    .None
+}
+
+priv fn clamp_offset(source: str, offset: u64) -> u64 {
+    let n = source.len()
+    let at = if offset > n { n } else { offset }
+    source.floor_char_boundary(at)
+}
+
+priv fn locate(source: str, offset: u64) -> (u64, u64) {
+    let at = clamp_offset(source, offset)
+    let line: u64 = 1
+    let col: u64 = 1
+    let i: u64 = 0
+    while i < at {
+        let d = std.text.decode_char(source, i)
+        if d.c == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += d.len
+    }
+    (line, col)
+}
+
+/// Build a span from 0-based byte offsets, filling 1-based line and column from `source`.
+pub fn Span.from_source(source: str, start: u64, end: u64) -> Span {
+    let s = clamp_offset(source, start)
+    let e = clamp_offset(source, if end < s { s } else { end })
+    let (line, col) = locate(source, s)
+    let (end_line, end_col) = if e == s { (line, col) } else { locate(source, e) }
+    Span { start: s, end: e, line, col, end_line, end_col }
+}
+
+priv fn cmp_diag(a: Diagnostic, b: Diagnostic) -> Ordering {
+    let by_file = std.text.cmp(a.file, b.file)
+    if !(by_file is .Equal) { return by_file }
+    if a.span.start < b.span.start { return .Less }
+    if a.span.start > b.span.start { return .Greater }
+    std.text.cmp(a.rule_id, b.rule_id)
+}
+
+/// Sort findings by `(file, span.start, rule_id)`.
+pub fn sort(mut diags: Vec<Diagnostic>) {
+    diags.sort_by { a, b => cmp_diag(a, b) }
+}
+
+priv fn push_u64(mut out: str, n: u64) {
+    std.text.push_u64(mut out, n)
+}
+
+/// Compact line: `file:line:col: severity[rule_id]: message`.
+pub fn render_compact(diags: Vec<Diagnostic>) -> str {
+    let out = ""
+    for d in diags {
+        out.push(d.file)
+        out.push(":")
+        push_u64(mut out, d.span.line)
+        out.push(":")
+        push_u64(mut out, d.span.col)
+        out.push(": ")
+        out.push(d.severity.label())
+        out.push("[")
+        out.push(d.rule_id)
+        out.push("]: ")
+        out.push(d.message)
+        out.push("\n")
+    }
+    out
+}
+
+/// rustc-style TTY block for each finding.
+pub fn render_tty(diags: Vec<Diagnostic>) -> str {
+    let out = ""
+    for d in diags {
+        out.push(d.severity.label())
+        out.push("[")
+        out.push(d.rule_id)
+        out.push("]: ")
+        out.push(d.message)
+        out.push("\n  --> ")
+        out.push(d.file)
+        out.push(":")
+        push_u64(mut out, d.span.line)
+        out.push(":")
+        push_u64(mut out, d.span.col)
+        out.push("\n")
+    }
+    out
+}
+
+/// JSON array of diagnostics.
+pub fn render_json(diags: Vec<Diagnostic>) -> str {
+    std.json.encode(diags)
+}

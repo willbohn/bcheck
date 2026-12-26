@@ -1,0 +1,12 @@
+/// `bcheck`: a single-binary formatter and linter for YAML, TOML, JSON, Markdown,
+/// GitHub Actions, and Dockerfiles.
+Package {
+    name: "bcheck"
+    version: "0.1.0"
+    entry: "bcheck.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

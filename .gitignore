@@ -1,0 +1,9 @@
+.blood/
+/bcheck
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

@@ -1,0 +1,187 @@
+/// `bcheck` command-line entry: `check`, `fmt`, `--help`, and `--version`.
+namespace bcheck
+
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+@cli.Command(name: "bcheck", version: "0.1.0", about: "Format and lint YAML, TOML, JSON, Markdown, GitHub Actions, and Dockerfiles")
+priv enum Cmd {
+    @cli.Command(help: "Report findings in PATHS (default: .)")
+    Check {
+        @cli.Command(long: "format", last_wins: true, default: "tty", value_name: "FMT", help: "Output format: tty, compact, json, or sarif")
+        format: str,
+        @cli.Command(positional: true, value_name: "PATH", help: "Files or directories to scan")
+        paths: Vec<str>,
+    },
+    @cli.Command(help: "Format PATHS (default: .)")
+    Fmt {
+        @cli.Command(help: "Exit 1 if any file would change")
+        check: bool,
+        @cli.Command(help: "Write formatted files in place")
+        write: bool,
+        @cli.Command(help: "Print a unified diff of pending changes")
+        diff: bool,
+        @cli.Command(positional: true, value_name: "PATH", help: "Files or directories to format")
+        paths: Vec<str>,
+    },
+}
+
+priv fn usage(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    2
+}
+
+priv fn io_error(path: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bcheck: cannot read $path")
+    2
+}
+
+priv fn default_paths(paths: Vec<str>) -> Vec<str> {
+    if paths.is_empty() { ["."] } else { paths }
+}
+
+priv fn missing_roots(roots: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for root in roots {
+        let present = std.sys.Fs.exists(root) ?? false
+        if !present { return .Some(root.clone()) }
+    }
+    .None
+}
+
+priv fn load_config() -> Config needs { std.sys.Fs } fails { ConfigError } {
+    Config.load_cwd()?
+}
+
+priv fn scan(paths: Vec<str>, cfg: Config) -> bcheck.walk.Scan needs { std.sys.Fs } {
+    bcheck.walk.discover(default_paths(paths), cfg.exclude)
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 2,
+    }
+}
+
+/// Identity formatter until per-format printers land.
+priv fn format_source(_format: bcheck.walk.Format, text: str) -> str {
+    let edits: Vec<bcheck.diag.TextEdit> = []
+    bcheck.fix.apply(text, edits) ?? text.clone()
+}
+
+priv fn run_check(format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let format = bcheck.diag.OutputFormat.parse(format_name) ?? return usage("bcheck: unknown --format (expected tty, compact, json, or sarif)")
+    let cfg = try { load_config()? } catch {
+        ConfigError.Io { path } => return io_error(path),
+        ConfigError.Parse { path, message } => return usage("bcheck: $path: $message"),
+        ConfigError.Type { path, key } => return usage("bcheck: $path: `$key` must be an array of strings"),
+    }
+    let roots = default_paths(paths)
+    if missing_roots(roots) is .Some(path) { return io_error(path) }
+    let scanned = scan(roots, cfg)
+    if scanned.errors.len() > 0 { return io_error(scanned.errors[0].clone()) }
+    for found in scanned.files {
+        let text = try { read_file(found.path)? } catch {
+            std.sys.IoError { .. } => return io_error(found.path),
+            std.Malformed { .. } => return usage("bcheck: ${found.path}: not valid UTF-8"),
+        }
+        let _ = bcheck.diag.Span.from_source(text, 0, text.len())
+    }
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let kept = cfg.keep(move diags)
+    bcheck.diag.sort(mut kept)
+    let out = match format {
+        .Sarif => {
+            let registry: Vec<bcheck.diag.RuleMeta> = []
+            let text = bcheck.sarif.encode(VERSION, kept, registry)
+            text.push("\n")
+            text
+        },
+        .Tty => bcheck.diag.render_tty(kept),
+        .Compact => bcheck.diag.render_compact(kept),
+        .Json => {
+            let text = bcheck.diag.render_json(kept)
+            text.push("\n")
+            text
+        },
+    }
+    let written = write_stdout(out)
+    if written != 0 { return written }
+    if kept.len() > 0 { 1 } else { 0 }
+}
+
+priv fn fmt_mode_count(check: bool, write: bool, diff: bool) -> u64 {
+    let n = 0
+    if check { n += 1 }
+    if write { n += 1 }
+    if diff { n += 1 }
+    n
+}
+
+priv fn run_fmt(check: bool, write: bool, diff: bool, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if fmt_mode_count(check, write, diff) > 1 {
+        return usage("bcheck: --check, --write, and --diff are mutually exclusive")
+    }
+    let cfg = try { load_config()? } catch {
+        ConfigError.Io { path } => return io_error(path),
+        ConfigError.Parse { path, message } => return usage("bcheck: $path: $message"),
+        ConfigError.Type { path, key } => return usage("bcheck: $path: `$key` must be an array of strings"),
+    }
+    let roots = default_paths(paths)
+    if missing_roots(roots) is .Some(path) { return io_error(path) }
+    let scanned = scan(roots, cfg)
+    if scanned.errors.len() > 0 { return io_error(scanned.errors[0].clone()) }
+    let changed = false
+    let printed = ""
+    for found in scanned.files {
+        let before = try { read_file(found.path)? } catch {
+            std.sys.IoError { .. } => return io_error(found.path),
+            std.Malformed { .. } => return usage("bcheck: ${found.path}: not valid UTF-8"),
+        }
+        let after = format_source(found.format, before)
+        if after == before { continue }
+        changed = true
+        if diff {
+            printed.push(bcheck.fix.unified_diff(found.path, before, after))
+        } else if write || (!check && !diff) {
+            try { std.sys.write_text(found.path, after)? } catch {
+                std.sys.IoError { .. } => return io_error(found.path),
+            }
+        }
+    }
+    if diff {
+        let written = write_stdout(printed)
+        if written != 0 { return written }
+    }
+    if check && changed { 1 } else { 0 }
+}
+
+/// Run `bcheck` with an explicit argument list (`std.os.args()` form).
+pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = try { cli.parse_versioned<Cmd>("bcheck", VERSION, args)? } catch {
+        u => {
+            if u.code == 0 {
+                let _ = write_stdout(u.message)
+                return 0
+            }
+            std.sys.Stdio.eprintln(u.message)
+            return 2
+        },
+    }
+    match cmd {
+        .Check { format, paths } => run_check(format, paths),
+        .Fmt { check, write, diff, paths } => run_fmt(check, write, diff, paths),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_args(std.os.args())
+    }
+}

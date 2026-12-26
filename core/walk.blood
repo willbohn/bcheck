@@ -1,0 +1,116 @@
+/// File discovery and format classification.
+namespace bcheck.walk
+
+/// Formats `bcheck` knows how to route.
+@derive(Copy, Eq)
+pub enum Format {
+    Yaml
+    GitHubActions
+    Toml
+    Json
+    Markdown
+    Dockerfile
+}
+
+/// One discovered file and its format.
+@derive(Eq)
+pub struct Found {
+    pub path: str
+    pub format: Format
+}
+
+/// Discovery result: matching files plus paths the walker could not read.
+pub struct Scan {
+    pub files: Vec<Found>
+    pub errors: Vec<str>
+}
+
+priv fn file_name(path: str) -> str {
+    std.path.file_name(path) ?? path.clone()
+}
+
+priv fn has_ext(name: str, ext: str) -> bool {
+    name.ends_with(ext)
+}
+
+priv fn is_yaml_name(name: str) -> bool {
+    has_ext(name, ".yml") || has_ext(name, ".yaml")
+}
+
+priv fn under_github_actions(path: str) -> bool {
+    if path.starts_with(".github/workflows/") { return true }
+    if path.starts_with(".github/actions/") { return true }
+    if path.contains("/.github/workflows/") { return true }
+    path.contains("/.github/actions/")
+}
+
+/// Classify `path` by filename, extension, and GitHub Actions location.
+pub fn classify(path: str) -> Option<Format> {
+    let name = file_name(path)
+    if under_github_actions(path) && is_yaml_name(name) { return .Some(.GitHubActions) }
+    if name == "Dockerfile" { return .Some(.Dockerfile) }
+    if name.starts_with("Dockerfile.") { return .Some(.Dockerfile) }
+    if name.ends_with(".Dockerfile") { return .Some(.Dockerfile) }
+    if is_yaml_name(name) { return .Some(.Yaml) }
+    if has_ext(name, ".toml") { return .Some(.Toml) }
+    if has_ext(name, ".json") { return .Some(.Json) }
+    if has_ext(name, ".md") || has_ext(name, ".markdown") { return .Some(.Markdown) }
+    .None
+}
+
+priv fn hidden_segment(part: str) -> bool {
+    part.starts_with(".") && part != ".github" && part != "." && part != ".."
+}
+
+priv fn skip_hidden_path(path: str) -> bool {
+    for part in path.split("/") {
+        if hidden_segment(part) { return true }
+    }
+    false
+}
+
+priv fn already_have(files: Vec<Found>, path: str) -> bool {
+    for f in files {
+        if f.path == path { return true }
+    }
+    false
+}
+
+priv fn parse_excludes(patterns: Vec<str>) -> Vec<walk.Glob> {
+    let globs: Vec<walk.Glob> = []
+    for p in patterns {
+        globs.push(walk.Glob.parse(p))
+    }
+    globs
+}
+
+priv fn cmp_found(a: Found, b: Found) -> Ordering {
+    std.text.cmp(a.path, b.path)
+}
+
+/// Walk `roots`, keep classified files, and return a path-sorted list.
+pub fn discover(roots: Vec<str>, excludes: Vec<str>) -> Scan needs { std.sys.Fs } {
+    let opts = walk.Options.new(roots)
+    opts.hidden = true
+    opts.gitignore = .Always
+    opts.enter_git = false
+    opts.sorted = true
+    opts.excludes = parse_excludes(excludes)
+    let w = walk.Walk.new(opts)
+    let files: Vec<Found> = []
+    while w.next() is .Some(entry) {
+        if !(entry.kind is std.sys.FileKind.File) { continue }
+        if !entry.rel.is_empty() && skip_hidden_path(entry.rel) { continue }
+        if classify(entry.path) is .Some(format) {
+            if !already_have(files, entry.path) {
+                files.push(Found { path: entry.path.clone(), format })
+            }
+        }
+    }
+    files.sort_by { a, b => cmp_found(a, b) }
+    let errors: Vec<str> = []
+    for e in w.all_errors() {
+        errors.push(e.clone())
+    }
+    Scan { files, errors }
+}
