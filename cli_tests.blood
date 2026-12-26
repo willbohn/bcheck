@@ -321,6 +321,77 @@ test "fmt check, diff, and write yaml and workflows" {
     }
 }
 
+test "check dockerfile fixtures and sarif output" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "testdata/dockerfile/clean.Dockerfile"]) == 0
+            assert run_args(["check", "--format", "text", "testdata/dockerfile/clean.Dockerfile"]) == 0
+            assert run_args(["check", "--format", "compact", "testdata/dockerfile/unpinned.Dockerfile"]) == 1
+            let compact = std.sys.Stdio.Capture.stdout_text()?
+            assert compact.contains("docker.unpinned-base")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_args(["check", "--format", "json", "testdata/dockerfile/add-local.Dockerfile"]) == 1
+            let json_out = std.sys.Stdio.Capture.stdout_text()?
+            assert json_out.contains("docker.prefer-copy")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_args(["check", "--format", "sarif", "testdata/dockerfile/unpinned.Dockerfile"]) == 1
+            let sarif = std.sys.Stdio.Capture.stdout_text()?
+            assert sarif.contains("\"id\":\"docker.unpinned-base\"")
+            assert sarif.contains("\"ruleId\":\"docker.unpinned-base\"")
+            assert sarif.contains("\"name\":\"DockerUnpinnedBase\"")
+        }
+    }
+}
+
+test "check --fix rewrites dockerfile lowercase instructions" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let t = std.test.TempDir.with_prefix("bcheck-docker-fix")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("Dockerfile")?
+        std.sys.write_text(path, "from alpine:3.20\nrun echo hi\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "--fix", path.clone()]) == 0
+            assert std.sys.Fs.read_text(path)? == "FROM alpine:3.20\nRUN echo hi\n"
+        }
+    }
+}
+
+test "fmt check and write dockerfile preserves heredocs" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let t = std.test.TempDir.with_prefix("bcheck-fmt-docker")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("Dockerfile")?
+        std.sys.write_text(path, "from alpine:3.20\nrun <<EOF\nkeep  \nEOF\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["fmt", "--check", path.clone()]) == 1
+            assert run_args(["fmt", "--write", path.clone()]) == 0
+            assert std.sys.Fs.read_text(path)? == "FROM alpine:3.20\nRUN <<EOF\nkeep  \nEOF\n"
+            assert run_args(["fmt", "--check", path]) == 0
+        }
+    }
+}
+
+test "disable filters docker.unpinned-base" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let had = std.sys.Fs.exists(".bcheck.toml")?
+        if !had {
+            std.sys.write_text(".bcheck.toml", "disable = [\"docker.unpinned-base\"]\n")?
+            defer std.sys.Fs.remove(".bcheck.toml")?
+            provide { std.sys.Stdio.Capture } {
+                assert run_args(["check", "testdata/dockerfile/unpinned.Dockerfile"]) == 0
+            }
+        }
+    }
+}
+
 test "exclude skips json fixtures" {
     provide { std.sys.Host } {
         let lock = cli_lock()?

@@ -4,7 +4,7 @@ Single-binary formatter and linter for YAML, TOML, JSON, Markdown, GitHub Action
 
 ## Status
 
-v0.1 is in progress. JSON, TOML, YAML, GitHub Actions, and Markdown formatters, validators, and lint rules are implemented. Dockerfiles are discovered but not yet checked or rewritten.
+v0.1 is in progress. JSON, TOML, YAML, GitHub Actions, Markdown, and Dockerfile formatters, validators, and lint rules are implemented.
 
 ## Install
 

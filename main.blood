@@ -83,7 +83,7 @@ priv fn check_file(found: bcheck.walk.Found, text: str) -> Vec<bcheck.diag.Diagn
         .Yaml => bcheck.yaml_fmt.check(found.path, text),
         .GitHubActions => bcheck.gha.check(found.path, text),
         .Markdown => bcheck.markdown.check(found.path, text),
-        .Dockerfile => [],
+        .Dockerfile => bcheck.dockerfile.check(found.path, text),
     }
 }
 
@@ -114,7 +114,7 @@ priv fn format_file(format: bcheck.walk.Format, text: str) -> str fails { Format
             }
         },
         .Markdown => bcheck.markdown.format(text),
-        .Dockerfile => text.clone(),
+        .Dockerfile => bcheck.dockerfile.format(text),
     }
 }
 
