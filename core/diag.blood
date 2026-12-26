@@ -172,13 +172,3 @@ pub fn render_tty(diags: Vec<Diagnostic>) -> str {
 pub fn render_json(diags: Vec<Diagnostic>) -> str {
     std.json.encode(diags)
 }
-
-/// Render diagnostics in the requested text/JSON format. SARIF is handled by `bcheck.sarif`.
-pub fn render(format: OutputFormat, diags: Vec<Diagnostic>) -> str {
-    match format {
-        .Tty => render_tty(diags),
-        .Compact => render_compact(diags),
-        .Json => render_json(diags),
-        .Sarif => render_json(diags),
-    }
-}

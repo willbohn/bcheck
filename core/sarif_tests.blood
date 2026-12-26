@@ -139,3 +139,26 @@ test "sarif uses registry metadata when present" {
     assert text.contains("example rule")
     assert text.contains("https://example.invalid/r.err")
 }
+
+test "sarif omits empty helpUri" {
+    let diags: Vec<bcheck.diag.Diagnostic> = [finding("r.err", .Error, "e")]
+    let registry: Vec<bcheck.diag.RuleMeta> = []
+    let text = encode("0.1.0", diags, registry)
+    assert !text.contains("helpUri")
+}
+
+test "sarif percent-encodes artifact uri" {
+    let d = bcheck.diag.Diagnostic {
+        file: "my file.yml",
+        rule_id: "r.err",
+        severity: .Error,
+        span: bcheck.diag.Span.from_source("hi\n", 0, 1),
+        message: "e",
+        fix: .None,
+    }
+    let diags: Vec<bcheck.diag.Diagnostic> = [d]
+    let registry: Vec<bcheck.diag.RuleMeta> = []
+    let text = encode("0.1.0", diags, registry)
+    assert text.contains("my%20file.yml")
+    assert !text.contains("my file.yml")
+}

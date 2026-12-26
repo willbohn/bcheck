@@ -56,7 +56,7 @@ priv struct ReportingDescriptor {
     priv name: str
     @std.Json(rename: "shortDescription")
     priv short_description: Message
-    @std.Json(rename: "helpUri")
+    @std.Json(rename: "helpUri", omit_empty)
     priv help_uri: str
     @std.Json(rename: "defaultConfiguration")
     priv default_configuration: DefaultConfiguration
@@ -132,6 +132,33 @@ priv fn collect_rules(diags: Vec<bcheck.diag.Diagnostic>, registry: Vec<bcheck.d
     rules
 }
 
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn uri_keep(b: u8) -> bool {
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    b == '-' || b == '.' || b == '_' || b == '~' || b == '/'
+}
+
+priv fn encode_uri(path: str) -> str {
+    let out = ""
+    let bytes: [u8] = path
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if uri_keep(b) {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            out.push("%")
+            out.push(std.text.from_scalar(hex_digit(b / 16).to_u32()))
+            out.push(std.text.from_scalar(hex_digit(b % 16).to_u32()))
+        }
+    }
+    out
+}
+
 priv fn result_of(d: bcheck.diag.Diagnostic) -> Result {
     Result {
         rule_id: d.rule_id.clone(),
@@ -140,7 +167,7 @@ priv fn result_of(d: bcheck.diag.Diagnostic) -> Result {
         locations: [
             Location {
                 physical_location: PhysicalLocation {
-                    artifact_location: ArtifactLocation { uri: d.file.clone() },
+                    artifact_location: ArtifactLocation { uri: encode_uri(d.file) },
                     span: Region {
                         start_line: d.span.line,
                         start_column: d.span.col,

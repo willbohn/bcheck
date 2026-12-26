@@ -8,6 +8,21 @@ test "apply non-overlapping edits in reverse order" {
     assert apply("abc", edits)? == "AbC"
 }
 
+test "apply rejects empty insert at start of another edit" {
+    let edits: Vec<bcheck.diag.TextEdit> = [
+        bcheck.diag.TextEdit { start: 0, end: 0, replacement: "X" },
+        bcheck.diag.TextEdit { start: 0, end: 2, replacement: "Z" },
+    ]
+    let failed = try {
+        let _ = apply("abcd", edits)?
+        false
+    } catch {
+        Error.Overlap { .. } => true,
+        Error.Invalid { .. } => false,
+    }
+    assert failed
+}
+
 test "apply rejects overlapping edits" {
     let edits: Vec<bcheck.diag.TextEdit> = [
         bcheck.diag.TextEdit { start: 0, end: 2, replacement: "x" },
@@ -45,4 +60,20 @@ test "unified diff shows replaced lines" {
     assert diff.contains("+++ b/a.yml\n")
     assert diff.contains("-two\n")
     assert diff.contains("+TWO\n")
+}
+
+test "unified diff records removal of trailing newline" {
+    let diff = unified_diff("a.yml", "one\n", "one")
+    assert diff.contains("@@")
+    assert diff.contains("-one\n")
+    assert diff.contains("+one\n")
+    assert diff.contains("\\ No newline at end of file\n")
+}
+
+test "unified diff records addition of trailing newline" {
+    let diff = unified_diff("a.yml", "one", "one\n")
+    assert diff.contains("@@")
+    assert diff.contains("-one\n")
+    assert diff.contains("+one\n")
+    assert diff.contains("\\ No newline at end of file\n")
 }

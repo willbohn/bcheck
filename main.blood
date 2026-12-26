@@ -99,11 +99,17 @@ priv fn run_check(format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, s
     let out = match format {
         .Sarif => {
             let registry: Vec<bcheck.diag.RuleMeta> = []
-            bcheck.sarif.encode(VERSION, kept, registry)
+            let text = bcheck.sarif.encode(VERSION, kept, registry)
+            text.push("\n")
+            text
         },
         .Tty => bcheck.diag.render_tty(kept),
         .Compact => bcheck.diag.render_compact(kept),
-        .Json => bcheck.diag.render_json(kept),
+        .Json => {
+            let text = bcheck.diag.render_json(kept)
+            text.push("\n")
+            text
+        },
     }
     let written = write_stdout(out)
     if written != 0 { return written }
