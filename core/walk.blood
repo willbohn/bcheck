@@ -48,9 +48,10 @@ priv fn under_github_actions(path: str) -> bool {
 pub fn classify(path: str) -> Option<Format> {
     let name = file_name(path)
     if under_github_actions(path) && is_yaml_name(name) { return .Some(.GitHubActions) }
-    if name == "Dockerfile" { return .Some(.Dockerfile) }
-    if name.starts_with("Dockerfile.") { return .Some(.Dockerfile) }
-    if name.ends_with(".Dockerfile") { return .Some(.Dockerfile) }
+    if name == "Dockerfile" || name == "Containerfile" { return .Some(.Dockerfile) }
+    if name.starts_with("Dockerfile.") || name.starts_with("Containerfile.") { return .Some(.Dockerfile) }
+    if name.ends_with(".Dockerfile") || name.ends_with(".dockerfile") { return .Some(.Dockerfile) }
+    if name.ends_with(".Containerfile") || name.ends_with(".containerfile") { return .Some(.Dockerfile) }
     if is_yaml_name(name) { return .Some(.Yaml) }
     if has_ext(name, ".toml") { return .Some(.Toml) }
     if has_ext(name, ".json") { return .Some(.Json) }

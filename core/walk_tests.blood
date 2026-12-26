@@ -17,6 +17,10 @@ test "classify routes all six formats" {
     assert classify("Dockerfile") is .Some(.Dockerfile)
     assert classify("Dockerfile.dev") is .Some(.Dockerfile)
     assert classify("web.Dockerfile") is .Some(.Dockerfile)
+    assert classify("Containerfile") is .Some(.Dockerfile)
+    assert classify("Containerfile.dev") is .Some(.Dockerfile)
+    assert classify("web.dockerfile") is .Some(.Dockerfile)
+    assert classify("web.containerfile") is .Some(.Dockerfile)
     assert classify("main.blood") is .None
 }
 

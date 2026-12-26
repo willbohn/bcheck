@@ -1,0 +1,209 @@
+namespace bcheck.dockerfile
+
+fn ids(diags: Vec<bcheck.diag.Diagnostic>) -> Vec<str> {
+    [d.rule_id.clone() for d in diags]
+}
+
+fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+fn of_rule(diags: Vec<bcheck.diag.Diagnostic>, rule: str) -> Vec<bcheck.diag.Diagnostic> {
+    diags.filter({ d => d.rule_id == rule })
+}
+
+test "clean multi-stage dockerfile reports no findings" {
+    let src = "# syntax=docker/dockerfile:1\nFROM scratch AS empty\nFROM alpine:3.20 AS builder\nFROM builder\nCOPY --from=builder /out /out\nRUN echo ok\n"
+    assert check("clean.Dockerfile", src).len() == 0
+}
+
+test "parser directives stop at the first ordinary comment" {
+    let src = "# syntax=docker/dockerfile:1\n# escape=`\n# not a directive\nFROM alpine:3.20\nRUN echo hello `\n    && echo world\n"
+    assert check("dir.Dockerfile", src).len() == 0
+}
+
+test "custom escape continues lines and skips comments inside continuations" {
+    let src = "# escape=`\nFROM alpine:3.20\nRUN echo one `\n    # skipped comment\n    && echo two\n"
+    assert check("esc.Dockerfile", src).len() == 0
+}
+
+test "heredoc bodies are not parsed as instructions" {
+    let src = "FROM alpine:3.20\nRUN <<EOF\nFROM ubuntu\ncd /tmp\nsudo true\nEOF\n"
+    let diags = check("here.Dockerfile", src)
+    assert !ids(diags).contains("docker.unpinned-base")
+    assert ids(diags).contains("docker.no-cd-in-run")
+    assert ids(diags).contains("docker.sudo")
+    assert format(src) == src
+}
+
+test "unterminated heredoc and unknown instructions are docker.syntax" {
+    let src = "FROM alpine:3.20\nNOPE value\nRUN <<EOF\nstill open\n"
+    let diags = of_rule(check("syn.Dockerfile", src), "docker.syntax")
+    assert diags.len() >= 2
+    assert diags[0].severity is .Error
+}
+
+test "unpinned bases include latest and registry ports without tags" {
+    let src = "FROM ubuntu\nFROM alpine:latest\nFROM localhost:5000/app\nFROM localhost:5000/app:1.2\nFROM scratch\nFROM alpine:3.20@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nFROM $${BASE}\nFROM alpine:$${TAG}\n"
+    let diags = of_rule(check("pin.Dockerfile", src), "docker.unpinned-base")
+    assert diags.len() == 3
+    assert diags[0].span.line == 1
+    assert diags[1].span.line == 2
+    assert diags[2].span.line == 3
+}
+
+test "stage aliases are not treated as unpinned images" {
+    let src = "FROM alpine:3.20 AS builder\nFROM builder\nCOPY --from=builder /out /out\n"
+    assert !ids(check("alias.Dockerfile", src)).contains("docker.unpinned-base")
+}
+
+test "ADD of a local file is prefer-copy but urls and archives stay quiet" {
+    let local = "FROM alpine:3.20\nADD --chmod=644 app.conf /etc/app.conf\n"
+    let diags = of_rule(check("add.Dockerfile", local), "docker.prefer-copy")
+    assert diags.len() == 1
+    assert diags[0].span.line == 2
+    let ok = "FROM alpine:3.20\nADD app.tar.gz /src\nADD https://example.invalid/file /tmp/file\nADD git://example.invalid/repo.git /src\n"
+    assert !ids(check("add-ok.Dockerfile", ok)).contains("docker.prefer-copy")
+}
+
+test "flagged JSON ADD keeps urls and archives quiet and still flags local files" {
+    let urls = "FROM alpine:3.20\nADD --chown=1000:1000 [\"https://example.com/a.txt\", \"/tmp/a.txt\"]\n"
+    assert !ids(check("add-json-url.Dockerfile", urls)).contains("docker.prefer-copy")
+    let archive = "FROM alpine:3.20\nADD --chmod=644 [\"archive.tar.gz\", \"/src\"]\n"
+    assert !ids(check("add-json-archive.Dockerfile", archive)).contains("docker.prefer-copy")
+    let local = "FROM alpine:3.20\nADD --chown=1000:1000 [\"app.conf\", \"/etc/app.conf\"]\n"
+    let diags = of_rule(check("add-json-local.Dockerfile", local), "docker.prefer-copy")
+    assert diags.len() == 1
+    assert diags[0].span.line == 2
+}
+
+test "RUN cd is flagged without matching substrings" {
+    let src = "FROM alpine:3.20\nRUN cd /tmp && echo abcd\nRUN echo gcd\nRUN echo ok && cd /app\n"
+    let diags = of_rule(check("cd.Dockerfile", src), "docker.no-cd-in-run")
+    assert diags.len() == 2
+    assert diags[0].span.line == 2
+    assert diags[1].span.line == 4
+}
+
+test "quoted cd and sudo stay quiet while command-position uses still flag" {
+    let quoted = "FROM alpine:3.20\nRUN echo \"cd /tmp\"\nRUN echo 'cd /tmp'\nRUN echo \"sudo\"\n"
+    let quoted_ids = ids(check("quoted.Dockerfile", quoted))
+    assert !quoted_ids.contains("docker.no-cd-in-run")
+    assert !quoted_ids.contains("docker.sudo")
+    let flagged = "FROM alpine:3.20\nRUN cd /app && make\nRUN sudo apt-get update && rm -rf /var/lib/apt/lists/*\n"
+    let flagged_ids = ids(check("cmd.Dockerfile", flagged))
+    assert flagged_ids.contains("docker.no-cd-in-run")
+    assert flagged_ids.contains("docker.sudo")
+    let exec = "FROM alpine:3.20\nRUN [\"sh\", \"-c\", \"cd /app && ls\"]\n"
+    assert ids(check("exec.Dockerfile", exec)).contains("docker.no-cd-in-run")
+}
+
+test "apt-get rules flag missing recommends and leftover lists" {
+    let src = "FROM debian:bookworm\nRUN apt-get update\nRUN apt-get install -y curl\nRUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*\nRUN --mount=type=cache,target=/var/lib/apt/lists apt-get update && apt-get install -y --no-install-recommends curl\n"
+    let rec = of_rule(check("apt.Dockerfile", src), "docker.apt-no-recommends")
+    assert rec.len() == 1
+    assert rec[0].span.line == 3
+    let lists = of_rule(check("apt.Dockerfile", src), "docker.apt-clean-lists")
+    assert lists.len() == 2
+    assert lists[0].span.line == 2
+    assert lists[1].span.line == 3
+}
+
+test "apt-get options before the verb are still recognized" {
+    let install_y = "FROM debian:bookworm\nRUN apt-get -y install curl\n"
+    let y_ids = ids(check("apt-y.Dockerfile", install_y))
+    assert y_ids.contains("docker.apt-no-recommends")
+    assert y_ids.contains("docker.apt-clean-lists")
+    let install_yes = "FROM debian:bookworm\nRUN apt-get --yes install curl\n"
+    let yes_ids = ids(check("apt-yes.Dockerfile", install_yes))
+    assert yes_ids.contains("docker.apt-no-recommends")
+    assert yes_ids.contains("docker.apt-clean-lists")
+    let update_qq = "FROM debian:bookworm\nRUN apt-get -qq update\n"
+    assert ids(check("apt-qq.Dockerfile", update_qq)).contains("docker.apt-clean-lists")
+}
+
+test "pip install requires no-cache unless env or cache mount" {
+    let src = "FROM python:3.12-slim\nRUN pip install requests\nRUN pip3 install --no-cache-dir requests\nRUN --mount=type=cache,target=/root/.cache/pip pip install requests\nENV PIP_NO_CACHE_DIR=1\nRUN python -m pip install requests\n"
+    let diags = of_rule(check("pip.Dockerfile", src), "docker.pip-no-cache")
+    assert diags.len() == 1
+    assert diags[0].span.line == 2
+}
+
+test "sudo is word-boundary safe" {
+    let src = "FROM alpine:3.20\nRUN sudo apk add curl\nRUN echo pseudo-sudo\nRUN echo sudoku\n"
+    let diags = of_rule(check("sudo.Dockerfile", src), "docker.sudo")
+    assert diags.len() == 1
+    assert diags[0].span.line == 2
+}
+
+test "lowercase instructions are flagged and spans stay on the keyword" {
+    let src = "from alpine:3.20\nRun echo hello\n"
+    let diags = of_rule(check("low.Dockerfile", src), "docker.lowercase-instruction")
+    assert diags.len() == 2
+    assert diags[0].span.line == 1
+    assert diags[0].span.col == 1
+    assert diags[1].span.line == 2
+}
+
+test "trailing whitespace is flagged on lf and crlf outside heredocs" {
+    let src = "FROM alpine:3.20  \nRUN echo hi\t\n"
+    let diags = of_rule(check("t.Dockerfile", src), "docker.trailing-whitespace")
+    assert diags.len() == 2
+    let crlf = "FROM alpine:3.20  \r\nRUN echo hi\r\n"
+    let crlf_diags = of_rule(check("c.Dockerfile", crlf), "docker.trailing-whitespace")
+    assert crlf_diags.len() == 1
+    assert crlf_diags[0].span.line == 1
+    let here = "FROM alpine:3.20\nRUN <<EOF\nkeep  \nEOF\n"
+    assert !ids(check("h.Dockerfile", here)).contains("docker.trailing-whitespace")
+}
+
+test "formatter uppercases, trims, preserves heredocs and crlf, and is idempotent" {
+    let src = "from alpine:3.20  \nrun <<EOF\nkeep  \nEOF\n"
+    let once = format(src)
+    assert once.starts_with("FROM alpine:3.20\n")
+    assert once.contains("RUN <<EOF\n")
+    assert once.contains("keep  \n")
+    assert format(once) == once
+    let crlf = "from alpine:3.20\r\nrun echo hi  \r\n"
+    let formatted = format(crlf)
+    assert formatted.contains("\r\n")
+    assert formatted.starts_with("FROM alpine:3.20\r\n")
+    assert format(formatted) == formatted
+    assert format("FROM scratch") == "FROM scratch\n"
+}
+
+test "repo dockerfile fixtures cover clean and failing cases" {
+    provide { std.sys.Host } {
+        let clean = read_fixture("testdata/dockerfile/clean.Dockerfile")?
+        assert check("testdata/dockerfile/clean.Dockerfile", clean).len() == 0
+        let unpinned = read_fixture("testdata/dockerfile/unpinned.Dockerfile")?
+        let unpinned_diags = of_rule(check("testdata/dockerfile/unpinned.Dockerfile", unpinned), "docker.unpinned-base")
+        assert unpinned_diags.len() == 3
+        let add = read_fixture("testdata/dockerfile/add-local.Dockerfile")?
+        assert ids(check("testdata/dockerfile/add-local.Dockerfile", add)).contains("docker.prefer-copy")
+        let cd = read_fixture("testdata/dockerfile/run-cd.Dockerfile")?
+        assert ids(check("testdata/dockerfile/run-cd.Dockerfile", cd)).contains("docker.no-cd-in-run")
+        let apt = read_fixture("testdata/dockerfile/apt.Dockerfile")?
+        let apt_ids = ids(check("testdata/dockerfile/apt.Dockerfile", apt))
+        assert apt_ids.contains("docker.apt-no-recommends")
+        assert apt_ids.contains("docker.apt-clean-lists")
+        let pip = read_fixture("testdata/dockerfile/pip.Dockerfile")?
+        assert ids(check("testdata/dockerfile/pip.Dockerfile", pip)).contains("docker.pip-no-cache")
+        let sudo = read_fixture("testdata/dockerfile/sudo.Dockerfile")?
+        assert ids(check("testdata/dockerfile/sudo.Dockerfile", sudo)).contains("docker.sudo")
+        let low = read_fixture("testdata/dockerfile/lowercase.Dockerfile")?
+        assert ids(check("testdata/dockerfile/lowercase.Dockerfile", low)).contains("docker.lowercase-instruction")
+        let esc = read_fixture("testdata/dockerfile/escape-backtick.Dockerfile")?
+        assert check("testdata/dockerfile/escape-backtick.Dockerfile", esc).len() == 0
+        let crlf = read_fixture("testdata/dockerfile/trailing-crlf.Dockerfile")?
+        assert ids(check("testdata/dockerfile/trailing-crlf.Dockerfile", crlf)).contains("docker.trailing-whitespace")
+        let here = read_fixture("testdata/dockerfile/heredoc.Dockerfile")?
+        assert format(here) == here
+        assert !ids(check("testdata/dockerfile/heredoc.Dockerfile", here)).contains("docker.trailing-whitespace")
+        let syn = read_fixture("testdata/dockerfile/syntax.Dockerfile")?
+        assert ids(check("testdata/dockerfile/syntax.Dockerfile", syn)).contains("docker.syntax")
+        let formatted = format(low)
+        assert format(formatted) == formatted
+        assert formatted.contains("FROM alpine:3.20")
+    }
+}

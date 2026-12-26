@@ -15,6 +15,17 @@ priv fn meta(id: str, name: str, short_description: str, default_severity: bchec
 /// Every rule `bcheck` can emit, in stable id order.
 pub fn all_rules() -> Vec<bcheck.diag.RuleMeta> {
     [
+        meta("docker.apt-clean-lists", "DockerAptCleanLists", "apt-get must remove /var/lib/apt/lists in the same RUN", .Warning, false),
+        meta("docker.apt-no-recommends", "DockerAptNoRecommends", "apt-get install is missing --no-install-recommends", .Warning, false),
+        meta("docker.format", "DockerFormat", "Dockerfile differs from formatted form", .Warning, true),
+        meta("docker.lowercase-instruction", "DockerLowercaseInstruction", "Instruction keywords must be uppercase", .Warning, true),
+        meta("docker.no-cd-in-run", "DockerNoCdInRun", "RUN uses cd instead of WORKDIR", .Warning, false),
+        meta("docker.pip-no-cache", "DockerPipNoCache", "pip install is missing --no-cache-dir", .Warning, false),
+        meta("docker.prefer-copy", "DockerPreferCopy", "ADD used for a local non-archive source", .Warning, false),
+        meta("docker.sudo", "DockerSudo", "RUN uses sudo", .Warning, false),
+        meta("docker.syntax", "DockerSyntax", "Malformed Dockerfile syntax or unterminated heredoc", .Error, false),
+        meta("docker.trailing-whitespace", "DockerTrailingWhitespace", "Trailing spaces or tabs", .Warning, true),
+        meta("docker.unpinned-base", "DockerUnpinnedBase", "FROM image is unpinned or uses latest", .Warning, false),
         meta("gha.deprecated-command", "GhaDeprecatedCommand", "Deprecated workflow command in a run script", .Warning, false),
         meta("gha.invalid-needs", "GhaInvalidNeeds", "Job needs an unknown job or forms a cycle", .Error, false),
         meta("gha.missing-permissions", "GhaMissingPermissions", "Workflow or jobs omit a permissions block", .Warning, false),

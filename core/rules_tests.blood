@@ -1,9 +1,20 @@
 namespace bcheck.rules
 
-test "registry lists json, toml, yaml, gha, and markdown rules with empty help uri" {
+test "registry lists json, toml, yaml, gha, markdown, and dockerfile rules with empty help uri" {
     let rules = all_rules()
-    assert rules.len() == 25
+    assert rules.len() == 36
     let ids = [r.id.clone() for r in rules]
+    assert ids.contains("docker.syntax")
+    assert ids.contains("docker.unpinned-base")
+    assert ids.contains("docker.prefer-copy")
+    assert ids.contains("docker.no-cd-in-run")
+    assert ids.contains("docker.apt-no-recommends")
+    assert ids.contains("docker.apt-clean-lists")
+    assert ids.contains("docker.pip-no-cache")
+    assert ids.contains("docker.sudo")
+    assert ids.contains("docker.lowercase-instruction")
+    assert ids.contains("docker.trailing-whitespace")
+    assert ids.contains("docker.format")
     assert ids.contains("json.syntax")
     assert ids.contains("json.duplicate-key")
     assert ids.contains("json.format")
@@ -34,9 +45,17 @@ test "registry lists json, toml, yaml, gha, and markdown rules with empty help u
         assert !rule.name.is_empty()
         assert !rule.short_description.is_empty()
     }
-    assert rules[0].id == "gha.deprecated-command"
-    assert rules[1].default_severity is .Error
+    assert rules[0].id == "docker.apt-clean-lists"
     assert rules[0].default_severity is .Warning
+    let docker_syntax = rules.filter({ r => r.id == "docker.syntax" })
+    assert docker_syntax.len() == 1
+    assert docker_syntax[0].default_severity is .Error
+    let docker_format = rules.filter({ r => r.id == "docker.format" })
+    assert docker_format.len() == 1
+    assert docker_format[0].fixable
+    let docker_pin = rules.filter({ r => r.id == "docker.unpinned-base" })
+    assert docker_pin.len() == 1
+    assert !docker_pin[0].fixable
     let md_format = rules.filter({ r => r.id == "md.format" })
     assert md_format.len() == 1
     assert md_format[0].fixable
