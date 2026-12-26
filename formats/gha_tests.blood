@@ -65,6 +65,30 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
 "
     assert !ids(check("s.yml", safe)).contains("gha.pull-request-target-checkout")
+    let head_ref = r"on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.head_ref }}
+"
+    assert ids(check("h.yml", head_ref)).contains("gha.pull-request-target-checkout")
+    let bracket_ref = r"on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github['head_ref'] }}
+"
+    assert ids(check("hb.yml", bracket_ref)).contains("gha.pull-request-target-checkout")
 }
 
 test "script injection and deprecated commands are reported from run scripts" {
@@ -108,6 +132,69 @@ jobs:
       - run: echo ${{ github.sha }}
 "
     assert !ids(check("ok.yml", safe)).contains("gha.script-injection")
+    let env_indirect = r"on: issues
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          TITLE: ${{ github.event.issue.title }}
+        run: echo $TITLE
+"
+    assert !ids(check("env.yml", env_indirect)).contains("gha.script-injection")
+    let head_ref_run = r"on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.head_ref }}
+"
+    assert ids(check("hr.yml", head_ref_run)).contains("gha.script-injection")
+    let bracket = r"on: issues
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.event['issue']['title'] }}
+"
+    assert ids(check("br.yml", bracket)).contains("gha.script-injection")
+    let label = r"on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.event.pull_request.head.label }}
+"
+    assert ids(check("lb.yml", label)).contains("gha.script-injection")
+    let author = r"on: push
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.event.head_commit.author.email }}
+      - run: echo ${{ github.event.commits[0].author.name }}
+"
+    assert ids(check("au.yml", author)).contains("gha.script-injection")
+    let pages = r"on: gollum
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.event.pages[0].page_name }}
+"
+    assert ids(check("pg.yml", pages)).contains("gha.script-injection")
     let deprecated = "on: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo \"::set-output name=x::1\"\n"
     assert ids(check("d.yml", deprecated)).contains("gha.deprecated-command")
     let save = "on: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo \"::save-state name=x::1\"\n"
@@ -125,6 +212,26 @@ test "invalid needs reports unknown jobs, self-dependency, and cycles" {
     let cycle_diags = check("c.yml", cycle).filter({ d => d.rule_id == "gha.invalid-needs" })
     assert cycle_diags.len() >= 1
     assert cycle_diags[0].message.contains("cycle")
+}
+
+test "gha diagnostic spans skip earlier comment lines" {
+    let uses_src = "on: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      # uses: actions/checkout@v4\n      - uses: actions/checkout@v4\n"
+    let uses_diags = check("uc.yml", uses_src).filter({ d => d.rule_id == "gha.unpinned-action" })
+    assert uses_diags.len() == 1
+    assert uses_diags[0].span.line == 9
+    let run_src = r"on: issues
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      # run: echo ${{ github.event.issue.title }}
+      - run: echo ${{ github.event.issue.title }}
+"
+    let run_diags = check("rc.yml", run_src).filter({ d => d.rule_id == "gha.script-injection" })
+    assert run_diags.len() == 1
+    assert run_diags[0].span.line == 9
 }
 
 test "gha formatter preserves comments and is idempotent" {

@@ -24,22 +24,90 @@ priv fn syntax_end(source: str, at: u64) -> u64 {
     if at < source.len() { at + 1 } else { at }
 }
 
-priv fn find_from(source: str, needle: str, from: u64) -> u64 {
-    try {
-        std.text.find_from(source, needle, from)?
-    } catch {
-        NotFound { .. } => {
-            try { std.text.find(source, needle)? } catch {
-                NotFound { .. } => 0,
-            }
-        },
-    }
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
 }
 
-priv fn span_of(source: str, needle: str, from: u64) -> (u64, u64) {
+priv fn skip_quoted(bytes: [u8], i: u64, end: u64, quote: u8) -> u64 {
+    let at = i + 1
+    while at < end {
+        let b = bytes[at]
+        if quote == '"' && b == '\\' {
+            at += 1
+            if at < end { at += 1 }
+            continue
+        }
+        at += 1
+        if b == quote {
+            if quote == '\'' && at < end && bytes[at] == '\'' {
+                at += 1
+                continue
+            }
+            return at
+        }
+    }
+    at
+}
+
+priv fn line_comment_at(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b == '"' || b == '\'' {
+            i = skip_quoted(bytes, i, end, b)
+            continue
+        }
+        if b == '#' && (i == start || is_space(bytes[i - 1])) { return i }
+        i += 1
+    }
+    end
+}
+
+priv fn mark_comment_bytes(source: str) -> Vec<bool> {
+    let bytes: [u8] = source
+    let commented = Vec.filled(bytes.len, false)
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            let content_end = if at_nl && i > line_start && bytes[i - 1] == '\r' { i - 1 } else { i }
+            let comment = line_comment_at(bytes, line_start, content_end)
+            let k = comment
+            while k < content_end {
+                commented[k] = true
+                k += 1
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    commented
+}
+
+priv fn match_uncommented(source: str, commented: Vec<bool>, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() || from > source.len() { return .None }
+    let n = needle.len()
+    if n > source.len() { return .None }
+    let i = from
+    while i + n <= source.len() {
+        if std.text.matches_at(source, i, needle) {
+            let blocked = i < commented.len() && commented[i]
+            if !blocked { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn span_of(source: str, commented: Vec<bool>, needle: str, from: u64) -> (u64, u64) {
     if needle.is_empty() { return (from, syntax_end(source, from)) }
-    let at = find_from(source, needle, from)
-    (at, at + needle.len())
+    if match_uncommented(source, commented, needle, from) is .Some(at) {
+        return (at, at + needle.len())
+    }
+    (from, syntax_end(source, from))
 }
 
 priv fn resolved(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
@@ -78,8 +146,51 @@ priv fn checkout_action(uses: str) -> bool {
     uses == "actions/checkout" || uses.starts_with("actions/checkout@")
 }
 
+priv fn is_expr_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn normalize_expr(expr: str) -> str {
+    let bytes: [u8] = expr
+    let out = std.text.with_capacity(expr.len())
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if is_expr_space(b) {
+            i += 1
+            continue
+        }
+        if b == '[' {
+            i += 1
+            while i < bytes.len && is_expr_space(bytes[i]) { i += 1 }
+            if i < bytes.len && (bytes[i] == '\'' || bytes[i] == '"') {
+                let quote = bytes[i]
+                i += 1
+                let start = i
+                while i < bytes.len && bytes[i] != quote { i += 1 }
+                out.push(".")
+                if i > start && expr.is_char_boundary(start) && expr.is_char_boundary(i) {
+                    out.push(expr[start..i])
+                }
+                if i < bytes.len { i += 1 }
+            }
+            while i < bytes.len && bytes[i] != ']' { i += 1 }
+            if i < bytes.len { i += 1 }
+            continue
+        }
+        if expr.is_char_boundary(i) && i + 1 <= expr.len() && expr.is_char_boundary(i + 1) {
+            out.push(expr[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
 priv fn untrusted_head_ref(value: str) -> bool {
-    value.contains("github.event.pull_request.head.sha") || value.contains("github.event.pull_request.head.ref")
+    let norm = normalize_expr(value)
+    if contains_field(norm, "github.head_ref") { return true }
+    if contains_field(norm, "github.event.pull_request.head.sha") { return true }
+    contains_field(norm, "github.event.pull_request.head.ref")
 }
 
 priv fn ident_char(b: u8) -> bool {
@@ -105,27 +216,26 @@ priv fn contains_field(hay: str, field: str) -> bool {
     false
 }
 
-priv fn commits_message(expr: str) -> bool {
-    let key = "github.event.commits"
-    let start = try { std.text.find(expr, key)? } catch {
-        NotFound { .. } => return false,
-    }
-    let rest = expr[start + key.len()..expr.len()]
-    rest.contains(".message")
-}
-
 priv fn untrusted_event_field(expr: str) -> bool {
-    if contains_field(expr, "github.event.issue.title") { return true }
-    if contains_field(expr, "github.event.issue.body") { return true }
-    if contains_field(expr, "github.event.pull_request.title") { return true }
-    if contains_field(expr, "github.event.pull_request.body") { return true }
-    if contains_field(expr, "github.event.pull_request.head.ref") { return true }
-    if contains_field(expr, "github.event.comment.body") { return true }
-    if contains_field(expr, "github.event.head_commit.message") { return true }
-    if contains_field(expr, "github.event.review.body") { return true }
-    if contains_field(expr, "github.event.discussion.title") { return true }
-    if contains_field(expr, "github.event.discussion.body") { return true }
-    commits_message(expr)
+    let norm = normalize_expr(expr)
+    if contains_field(norm, "github.head_ref") { return true }
+    if contains_field(norm, "github.event.issue.title") { return true }
+    if contains_field(norm, "github.event.issue.body") { return true }
+    if contains_field(norm, "github.event.pull_request.title") { return true }
+    if contains_field(norm, "github.event.pull_request.body") { return true }
+    if contains_field(norm, "github.event.pull_request.head.ref") { return true }
+    if contains_field(norm, "github.event.pull_request.head.label") { return true }
+    if contains_field(norm, "github.event.comment.body") { return true }
+    if contains_field(norm, "github.event.commits.message") { return true }
+    if contains_field(norm, "github.event.commits.author.name") { return true }
+    if contains_field(norm, "github.event.commits.author.email") { return true }
+    if contains_field(norm, "github.event.head_commit.message") { return true }
+    if contains_field(norm, "github.event.head_commit.author.name") { return true }
+    if contains_field(norm, "github.event.head_commit.author.email") { return true }
+    if contains_field(norm, "github.event.pages.page_name") { return true }
+    if contains_field(norm, "github.event.review.body") { return true }
+    if contains_field(norm, "github.event.discussion.title") { return true }
+    contains_field(norm, "github.event.discussion.body")
 }
 
 priv fn script_injection(script: str) -> bool {
@@ -177,7 +287,7 @@ priv fn job_has_permissions(doc: yaml.Doc, job: yaml.NodeId) -> bool {
     map_get(doc, node, "permissions") is .Some(_)
 }
 
-priv fn missing_permissions(file: str, source: str, doc: yaml.Doc, root: yaml.NodeId) -> Vec<bcheck.diag.Diagnostic> {
+priv fn missing_permissions(file: str, source: str, commented: Vec<bool>, doc: yaml.Doc, root: yaml.NodeId) -> Vec<bcheck.diag.Diagnostic> {
     let diags: Vec<bcheck.diag.Diagnostic> = []
     if map_get(doc, root, "permissions") is .Some(_) { return diags }
     let .Some(jobs) = map_get(doc, root, "jobs") else { return diags }
@@ -189,7 +299,7 @@ priv fn missing_permissions(file: str, source: str, doc: yaml.Doc, root: yaml.No
     while i < n {
         if doc.at(jobs_map, i * 2 + 1) is .Some(job) {
             if !job_has_permissions(doc, job) {
-                let (start, end) = span_of(source, "jobs:", 0)
+                let (start, end) = span_of(source, commented, "jobs:", 0)
                 diags.push(finding(
                     file,
                     "gha.missing-permissions",
@@ -210,6 +320,7 @@ priv fn missing_permissions(file: str, source: str, doc: yaml.Doc, root: yaml.No
 priv fn walk_uses(
     file: str,
     source: str,
+    commented: Vec<bool>,
     doc: yaml.Doc,
     node: yaml.NodeId,
     mut from: u64,
@@ -220,7 +331,7 @@ priv fn walk_uses(
         .Map => {
             if map_get(doc, target, "uses") is .Some(uses_node) {
                 if node_str(doc, uses_node) is .Some(uses) {
-                    let (start, end) = span_of(source, uses, from)
+                    let (start, end) = span_of(source, commented, uses, from)
                     from = end
                     if !pinned_sha(uses) {
                         diags.push(finding(
@@ -238,7 +349,7 @@ priv fn walk_uses(
             let i: u64 = 0
             while i < doc.child_count(target) {
                 if doc.at(target, i) is .Some(child) {
-                    from = walk_uses(file, source, doc, child, mut from, mut diags)
+                    from = walk_uses(file, source, commented, doc, child, mut from, mut diags)
                 }
                 i += 1
             }
@@ -247,7 +358,7 @@ priv fn walk_uses(
             let i: u64 = 0
             while i < doc.child_count(target) {
                 if doc.at(target, i) is .Some(child) {
-                    from = walk_uses(file, source, doc, child, mut from, mut diags)
+                    from = walk_uses(file, source, commented, doc, child, mut from, mut diags)
                 }
                 i += 1
             }
@@ -256,7 +367,7 @@ priv fn walk_uses(
             let i: u64 = 0
             while i < doc.child_count(target) {
                 if doc.at(target, i) is .Some(child) {
-                    from = walk_uses(file, source, doc, child, mut from, mut diags)
+                    from = walk_uses(file, source, commented, doc, child, mut from, mut diags)
                 }
                 i += 1
             }
@@ -269,6 +380,7 @@ priv fn walk_uses(
 priv fn walk_runs(
     file: str,
     source: str,
+    commented: Vec<bool>,
     doc: yaml.Doc,
     node: yaml.NodeId,
     mut from: u64,
@@ -279,38 +391,42 @@ priv fn walk_runs(
         .Map => {
             if map_get(doc, target, "run") is .Some(run_node) {
                 if node_str(doc, run_node) is .Some(script) {
-                    if script_injection(script) {
-                        let (start, end) = span_of(source, "run:", from)
+                    let inject = script_injection(script)
+                    let deprecated = deprecated_command(script)
+                    if inject || deprecated {
+                        let (start, end) = span_of(source, commented, "run:", from)
                         from = end
-                        diags.push(finding(
-                            file,
-                            "gha.script-injection",
-                            .Error,
-                            source,
-                            start,
-                            end,
-                            "run script interpolates untrusted github.event input",
-                        ))
-                    }
-                    if deprecated_command(script) {
-                        let (start, end) = span_of(source, "run:", from)
-                        from = end
-                        diags.push(finding(
-                            file,
-                            "gha.deprecated-command",
-                            .Warning,
-                            source,
-                            start,
-                            end,
-                            "run script uses deprecated workflow command ::set-output or ::save-state",
-                        ))
+                        if inject {
+                            diags.push(finding(
+                                file,
+                                "gha.script-injection",
+                                .Error,
+                                source,
+                                start,
+                                end,
+                                "run script interpolates untrusted github.event input",
+                            ))
+                        }
+                        if deprecated {
+                            diags.push(finding(
+                                file,
+                                "gha.deprecated-command",
+                                .Warning,
+                                source,
+                                start,
+                                end,
+                                "run script uses deprecated workflow command ::set-output or ::save-state",
+                            ))
+                        }
+                    } else if match_uncommented(source, commented, "run:", from) is .Some(at) {
+                        from = at + 4
                     }
                 }
             }
             let i: u64 = 0
             while i < doc.child_count(target) {
                 if doc.at(target, i) is .Some(child) {
-                    from = walk_runs(file, source, doc, child, mut from, mut diags)
+                    from = walk_runs(file, source, commented, doc, child, mut from, mut diags)
                 }
                 i += 1
             }
@@ -319,7 +435,7 @@ priv fn walk_runs(
             let i: u64 = 0
             while i < doc.child_count(target) {
                 if doc.at(target, i) is .Some(child) {
-                    from = walk_runs(file, source, doc, child, mut from, mut diags)
+                    from = walk_runs(file, source, commented, doc, child, mut from, mut diags)
                 }
                 i += 1
             }
@@ -332,6 +448,7 @@ priv fn walk_runs(
 priv fn walk_checkout(
     file: str,
     source: str,
+    commented: Vec<bool>,
     doc: yaml.Doc,
     node: yaml.NodeId,
     pull_request_target: bool,
@@ -350,7 +467,7 @@ priv fn walk_checkout(
                             if map_get(doc, with_map, "ref") is .Some(ref_node) {
                                 if node_str(doc, ref_node) is .Some(ref_value) {
                                     if untrusted_head_ref(ref_value) {
-                                        let (start, end) = span_of(source, ref_value, from)
+                                        let (start, end) = span_of(source, commented, ref_value, from)
                                         from = end
                                         diags.push(finding(
                                             file,
@@ -371,7 +488,7 @@ priv fn walk_checkout(
             let i: u64 = 0
             while i < doc.child_count(target) {
                 if doc.at(target, i) is .Some(child) {
-                    from = walk_checkout(file, source, doc, child, pull_request_target, mut from, mut diags)
+                    from = walk_checkout(file, source, commented, doc, child, pull_request_target, mut from, mut diags)
                 }
                 i += 1
             }
@@ -380,7 +497,7 @@ priv fn walk_checkout(
             let i: u64 = 0
             while i < doc.child_count(target) {
                 if doc.at(target, i) is .Some(child) {
-                    from = walk_checkout(file, source, doc, child, pull_request_target, mut from, mut diags)
+                    from = walk_checkout(file, source, commented, doc, child, pull_request_target, mut from, mut diags)
                 }
                 i += 1
             }
@@ -450,7 +567,7 @@ priv fn cycle_from(adj: Vec<Vec<u64>>, start: u64, mut state: Vec<u8>) -> bool {
     false
 }
 
-priv fn invalid_needs(file: str, source: str, doc: yaml.Doc, root: yaml.NodeId) -> Vec<bcheck.diag.Diagnostic> {
+priv fn invalid_needs(file: str, source: str, commented: Vec<bool>, doc: yaml.Doc, root: yaml.NodeId) -> Vec<bcheck.diag.Diagnostic> {
     let diags: Vec<bcheck.diag.Diagnostic> = []
     let .Some(jobs_node) = map_get(doc, root, "jobs") else { return diags }
     let jobs = resolved(doc, jobs_node)
@@ -470,7 +587,7 @@ priv fn invalid_needs(file: str, source: str, doc: yaml.Doc, root: yaml.NodeId) 
             let needs = collect_needs(doc, job)
             for need in needs {
                 if !has_id(ids, need) {
-                    let (start, end) = span_of(source, need, from)
+                    let (start, end) = span_of(source, commented, need, from)
                     from = end
                     diags.push(finding(
                         file,
@@ -492,7 +609,7 @@ priv fn invalid_needs(file: str, source: str, doc: yaml.Doc, root: yaml.NodeId) 
     i = 0
     while i < n {
         if cycle_from(adj, i, mut state) {
-            let (start, end) = span_of(source, "needs:", 0)
+            let (start, end) = span_of(source, commented, "needs:", 0)
             diags.push(finding(
                 file,
                 "gha.invalid-needs",
@@ -533,16 +650,19 @@ pub fn check(file: str, source: str) -> Vec<bcheck.diag.Diagnostic> {
         yaml.Error { .. } => return diags,
     }
     let .Some(root) = workflow_root(doc) else { return diags }
-    diags.append_move(missing_permissions(file, source, doc, root))
-    let from: u64 = 0
-    from = walk_uses(file, source, doc, root, mut from, mut diags)
+    let commented = mark_comment_bytes(source)
+    diags.append_move(missing_permissions(file, source, commented, doc, root))
+    let uses_from: u64 = 0
+    let _ = walk_uses(file, source, commented, doc, root, mut uses_from, mut diags)
     let prt = if map_get(doc, root, "on") is .Some(on) {
         triggers_on(doc, on, "pull_request_target")
     } else {
         false
     }
-    from = walk_checkout(file, source, doc, root, prt, mut from, mut diags)
-    from = walk_runs(file, source, doc, root, mut from, mut diags)
-    diags.append_move(invalid_needs(file, source, doc, root))
+    let checkout_from: u64 = 0
+    let _ = walk_checkout(file, source, commented, doc, root, prt, mut checkout_from, mut diags)
+    let run_from: u64 = 0
+    let _ = walk_runs(file, source, commented, doc, root, mut run_from, mut diags)
+    diags.append_move(invalid_needs(file, source, commented, doc, root))
     diags
 }
