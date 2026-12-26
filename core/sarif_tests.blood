@@ -131,6 +131,7 @@ test "sarif uses registry metadata when present" {
             short_description: "example rule",
             help_uri: "https://example.invalid/r.err",
             default_severity: .Error,
+            fixable: false,
         },
     ]
     let diags: Vec<bcheck.diag.Diagnostic> = [finding("r.err", .Error, "e")]

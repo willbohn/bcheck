@@ -1,8 +1,8 @@
 namespace bcheck.rules
 
-test "registry lists json, toml, yaml, and gha rules with empty help uri" {
+test "registry lists json, toml, yaml, gha, and markdown rules with empty help uri" {
     let rules = all_rules()
-    assert rules.len() == 18
+    assert rules.len() == 25
     let ids = [r.id.clone() for r in rules]
     assert ids.contains("json.syntax")
     assert ids.contains("json.duplicate-key")
@@ -22,6 +22,13 @@ test "registry lists json, toml, yaml, and gha rules with empty help uri" {
     assert ids.contains("gha.script-injection")
     assert ids.contains("gha.deprecated-command")
     assert ids.contains("gha.invalid-needs")
+    assert ids.contains("md.heading-increment")
+    assert ids.contains("md.single-h1")
+    assert ids.contains("md.fenced-code-language")
+    assert ids.contains("md.no-trailing-spaces")
+    assert ids.contains("md.no-multiple-blanks")
+    assert ids.contains("md.no-bare-url")
+    assert ids.contains("md.format")
     for rule in rules {
         assert rule.help_uri.is_empty()
         assert !rule.name.is_empty()
@@ -30,4 +37,10 @@ test "registry lists json, toml, yaml, and gha rules with empty help uri" {
     assert rules[0].id == "gha.deprecated-command"
     assert rules[1].default_severity is .Error
     assert rules[0].default_severity is .Warning
+    let md_format = rules.filter({ r => r.id == "md.format" })
+    assert md_format.len() == 1
+    assert md_format[0].fixable
+    let md_h1 = rules.filter({ r => r.id == "md.single-h1" })
+    assert md_h1.len() == 1
+    assert !md_h1[0].fixable
 }

@@ -37,6 +37,7 @@ pub struct RuleMeta {
     pub short_description: str
     pub help_uri: str
     pub default_severity: Severity
+    pub fixable: bool
 }
 
 /// One finding in one file.
@@ -71,7 +72,7 @@ pub fn Severity.label(s: Severity) -> str {
 
 /// Parse a `--format` value.
 pub fn OutputFormat.parse(name: str) -> Option<OutputFormat> {
-    if name == "tty" { return .Some(.Tty) }
+    if name == "tty" || name == "text" { return .Some(.Tty) }
     if name == "compact" { return .Some(.Compact) }
     if name == "json" { return .Some(.Json) }
     if name == "sarif" { return .Some(.Sarif) }

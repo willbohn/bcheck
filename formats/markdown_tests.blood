@@ -1,0 +1,121 @@
+namespace bcheck.markdown
+
+fn ids(diags: Vec<bcheck.diag.Diagnostic>) -> Vec<str> {
+    [d.rule_id.clone() for d in diags]
+}
+
+fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+test "clean markdown reports no findings" {
+    let src = "# Title\n\n## Next\n\nSee <https://example.invalid>.\n"
+    assert check("clean.md", src).len() == 0
+}
+
+test "heading increment flags skipped levels and allows decreases" {
+    let src = "# Title\n\n### Jump\n\n## Back\n\n## Same\n"
+    let diags = check("h.md", src).filter({ d => d.rule_id == "md.heading-increment" })
+    assert diags.len() == 1
+    assert diags[0].span.line == 3
+    assert diags[0].span.col == 1
+}
+
+test "heading spans stay on the heading after an earlier fence" {
+    let src = "```rust\n# not a heading\n```\n\n# Title\n\n### Jump\n"
+    let diags = check("span.md", src).filter({ d => d.rule_id == "md.heading-increment" })
+    assert diags.len() == 1
+    assert diags[0].span.line == 7
+    assert diags[0].span.col == 1
+}
+
+test "single h1 flags later h1 headings" {
+    let src = "# One\n\n# Two\n"
+    let diags = check("h1.md", src).filter({ d => d.rule_id == "md.single-h1" })
+    assert diags.len() == 1
+    assert diags[0].span.line == 3
+}
+
+test "fenced code without a language is flagged and closing fences stay quiet" {
+    let src = "```\ncode\n```\n\n```rust\nok\n```\n"
+    let diags = check("f.md", src).filter({ d => d.rule_id == "md.fenced-code-language" })
+    assert diags.len() == 1
+    assert diags[0].span.line == 1
+}
+
+test "trailing spaces allow a two-space hard break and flag other cases" {
+    let src = "keep two spaces  \nbad one \nbad three   \n  \n"
+    let diags = check("t.md", src).filter({ d => d.rule_id == "md.no-trailing-spaces" })
+    assert diags.len() == 3
+    assert diags[0].span.line == 2
+    assert diags[1].span.line == 3
+    assert diags[2].span.line == 4
+    let crlf = "keep two spaces  \r\nbad one \r\n"
+    let crlf_diags = check("c.md", crlf).filter({ d => d.rule_id == "md.no-trailing-spaces" })
+    assert crlf_diags.len() == 1
+    assert crlf_diags[0].span.line == 2
+}
+
+test "multiple blank lines outside fences are flagged" {
+    let src = "one\n\n\ntwo\n"
+    let diags = check("b.md", src).filter({ d => d.rule_id == "md.no-multiple-blanks" })
+    assert diags.len() == 1
+    assert diags[0].span.line == 3
+}
+
+test "bare urls ignore autolinks, markdown links, refs, and code" {
+    let src = "See https://example.invalid/bare and <https://example.invalid/auto>.\n[docs](https://example.invalid/docs)\n![img](https://example.invalid/img.png)\n`https://example.invalid/code`\n[docs]: https://example.invalid/ref\n"
+    let diags = check("u.md", src).filter({ d => d.rule_id == "md.no-bare-url" })
+    assert diags.len() == 1
+    assert diags[0].span.line == 1
+    assert diags[0].message.contains("bare URL")
+}
+
+test "frontmatter and fenced code do not create false positives" {
+    let src = "---\ntitle: Notes\n# not a heading\nhttps://example.invalid/fm\n---\n\n# Notes\n\n```python\n# comment\nhttps://example.invalid/fence\n\n\nstill fence\n```\n"
+    assert check("fm.md", src).len() == 0
+}
+
+test "formatter is idempotent and preserves fences, frontmatter, and crlf" {
+    let src = "---\ntitle: Notes\n---\n\n# Title  \n\n\nBody\n\n```txt\nkeep  \n\n\ncode\n```\n"
+    let once = format(src)
+    assert once.contains("title: Notes")
+    assert once.contains("keep  ")
+    assert once.contains("```txt")
+    assert format(once) == once
+    let crlf = "# Title\r\n\r\nBody  \r\n"
+    let formatted = format(crlf)
+    assert formatted.contains("\r\n")
+    assert format(formatted) == formatted
+    let missing = format("# Title")
+    assert missing == "# Title\n"
+}
+
+test "repo markdown fixtures cover clean and failing cases" {
+    provide { std.sys.Host } {
+        let clean = read_fixture("testdata/markdown/clean.md")?
+        assert check("testdata/markdown/clean.md", clean).len() == 0
+        let heading = read_fixture("testdata/markdown/heading-increment.md")?
+        assert ids(check("testdata/markdown/heading-increment.md", heading)).contains("md.heading-increment")
+        let h1 = read_fixture("testdata/markdown/multiple-h1.md")?
+        assert ids(check("testdata/markdown/multiple-h1.md", h1)).contains("md.single-h1")
+        let fence = read_fixture("testdata/markdown/missing-fence-language.md")?
+        assert ids(check("testdata/markdown/missing-fence-language.md", fence)).contains("md.fenced-code-language")
+        let bare = read_fixture("testdata/markdown/bare-url.md")?
+        let bare_ids = ids(check("testdata/markdown/bare-url.md", bare))
+        assert bare_ids.contains("md.no-bare-url")
+        let trail = read_fixture("testdata/markdown/trailing-and-blanks.md")?
+        let trail_ids = ids(check("testdata/markdown/trailing-and-blanks.md", trail))
+        assert trail_ids.contains("md.no-trailing-spaces")
+        assert trail_ids.contains("md.no-multiple-blanks")
+        assert trail_ids.contains("md.format")
+        let crlf = read_fixture("testdata/markdown/trailing-crlf.md")?
+        assert ids(check("testdata/markdown/trailing-crlf.md", crlf)).contains("md.no-trailing-spaces")
+        let fm = read_fixture("testdata/markdown/frontmatter-and-fences.md")?
+        assert check("testdata/markdown/frontmatter-and-fences.md", fm).len() == 0
+        let formatted = format(trail)
+        assert format(formatted) == formatted
+        assert !ids(check("fmt.md", formatted)).contains("md.no-trailing-spaces")
+        assert !ids(check("fmt.md", formatted)).contains("md.no-multiple-blanks")
+    }
+}
