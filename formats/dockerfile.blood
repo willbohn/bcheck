@@ -680,14 +680,38 @@ priv fn json_array_items(text: str) -> Vec<str> {
     items
 }
 
-priv fn add_needs_copy(args: str) -> bool {
-    let tokens = if args.trim().starts_with("[") { json_array_items(args) } else {
-        let raw = tokenize(args)
-        let i = skip_flags(raw)
-        let kept: Vec<str> = []
-        while i < raw.len() {
-            kept.push(raw[i].clone())
+priv fn strip_add_flags(args: str) -> str {
+    let bytes: [u8] = args
+    let i = skip_spaces(bytes, 0, bytes.len)
+    while i + 1 < bytes.len && bytes[i] == '-' && bytes[i + 1] == '-' {
+        let flag_start = i
+        while i < bytes.len && !is_space(bytes[i]) {
             i += 1
+        }
+        let flag = args[flag_start..i].clone()
+        i = skip_spaces(bytes, i, bytes.len)
+        if i < bytes.len && bytes[i] == '[' { break }
+        if !flag.contains("=") && i < bytes.len && bytes[i] != '-' {
+            if bytes[i] == '\'' || bytes[i] == '"' {
+                i = skip_quoted(bytes, i, bytes.len)
+            } else {
+                while i < bytes.len && !is_space(bytes[i]) {
+                    i += 1
+                }
+            }
+            i = skip_spaces(bytes, i, bytes.len)
+        }
+    }
+    args[i..args.len()].clone()
+}
+
+priv fn add_needs_copy(args: str) -> bool {
+    let rest = strip_add_flags(args)
+    let tokens = if rest.trim().starts_with("[") { json_array_items(rest) } else {
+        let raw = tokenize(rest)
+        let kept: Vec<str> = []
+        for tok in raw {
+            kept.push(tok.clone())
         }
         kept
     }
@@ -710,26 +734,149 @@ priv fn run_script(instr: Instr) -> str {
     text
 }
 
-priv fn has_word(text: str, word: str) -> bool {
-    let bytes: [u8] = text
-    let n = word.len()
-    if n == 0 || bytes.len < n { return false }
-    let i: u64 = 0
-    while i + n <= bytes.len {
-        let matched = true
-        for k in 0..n {
-            if ascii_lower_byte(bytes[i + k]) != ascii_lower_byte(word.byte(k)) {
-                matched = false
+priv fn run_command_text(instr: Instr) -> str {
+    let args = instr.args.trim()
+    if args.starts_with("[") {
+        let items = json_array_items(args)
+        for i in 0..items.len() {
+            if items[i] == "-c" && i + 1 < items.len() {
+                return items[i + 1].clone()
             }
         }
-        if matched {
-            let before_ok = i == 0 || !is_word_char(bytes[i - 1])
-            let after_ok = i + n == bytes.len || !is_word_char(bytes[i + n])
-            if before_ok && after_ok { return true }
+        return std.text.join(items, " ")
+    }
+    let text = instr.args.clone()
+    for doc in instr.heredocs {
+        text.push("\n")
+        text.push(doc.body)
+    }
+    text
+}
+
+priv fn skip_quoted_escapes(bytes: [u8], i: u64, end: u64) -> u64 {
+    if i >= end { return i }
+    let q = bytes[i]
+    if q != '\'' && q != '"' { return i }
+    let at = i + 1
+    while at < end {
+        if bytes[at] == '\\' && at + 1 < end {
+            at += 2
+            continue
+        }
+        if bytes[at] == q { return at + 1 }
+        at += 1
+    }
+    end
+}
+
+priv fn skip_env_assignment(bytes: [u8], i: u64, end: u64) -> u64 {
+    let at = i
+    if at >= end || !is_ident_start(bytes[at]) { return i }
+    at += 1
+    while at < end && is_ident_char(bytes[at]) {
+        at += 1
+    }
+    if at >= end || bytes[at] != '=' { return i }
+    at += 1
+    if at < end && (bytes[at] == '\'' || bytes[at] == '"') {
+        return skip_quoted_escapes(bytes, at, end)
+    }
+    while at < end && !is_space(bytes[at]) && bytes[at] != ';' && bytes[at] != '&' && bytes[at] != '|' && bytes[at] != '\n' {
+        at += 1
+    }
+    at
+}
+
+priv fn command_sep_at(bytes: [u8], i: u64) -> u64 {
+    if i >= bytes.len { return 0 }
+    if bytes[i] == '\n' || bytes[i] == ';' || bytes[i] == '(' || bytes[i] == '|' || bytes[i] == '&' {
+        if (bytes[i] == '|' || bytes[i] == '&') && i + 1 < bytes.len && bytes[i + 1] == bytes[i] {
+            return 2
+        }
+        return 1
+    }
+    0
+}
+
+priv fn invokes_command(script: str, word: str) -> bool {
+    let bytes: [u8] = script
+    let n = word.len()
+    let i = skip_spaces(bytes, 0, bytes.len)
+    while i < bytes.len && bytes[i] == '-' {
+        while i < bytes.len && !is_space(bytes[i]) {
+            i += 1
+        }
+        i = skip_spaces(bytes, i, bytes.len)
+    }
+    let at_command = true
+    while i < bytes.len {
+        if bytes[i] == '\'' || bytes[i] == '"' {
+            i = skip_quoted_escapes(bytes, i, bytes.len)
+            at_command = false
+            continue
+        }
+        let sep = command_sep_at(bytes, i)
+        if sep > 0 {
+            i += sep
+            at_command = true
+            continue
+        }
+        if is_space(bytes[i]) {
+            i += 1
+            continue
+        }
+        if at_command {
+            let skipped = skip_env_assignment(bytes, i, bytes.len)
+            if skipped > i {
+                i = skipped
+                continue
+            }
+            if i + n <= bytes.len {
+                let matched = true
+                for k in 0..n {
+                    if ascii_lower_byte(bytes[i + k]) != ascii_lower_byte(word.byte(k)) {
+                        matched = false
+                    }
+                }
+                let after_ok = i + n == bytes.len || !is_word_char(bytes[i + n])
+                if matched && after_ok { return true }
+            }
+            at_command = false
         }
         i += 1
     }
     false
+}
+
+priv fn next_token_end(bytes: [u8], i: u64, end: u64) -> u64 {
+    let at = i
+    while at < end && !is_space(bytes[at]) && bytes[at] != ';' && bytes[at] != '&' && bytes[at] != '|' && bytes[at] != '\n' {
+        at += 1
+    }
+    at
+}
+
+priv fn skip_apt_options(text: str, start: u64) -> u64 {
+    let bytes: [u8] = text
+    let i = skip_spaces(bytes, start, bytes.len)
+    while i < bytes.len && bytes[i] == '-' {
+        let tok_end = next_token_end(bytes, i, bytes.len)
+        let tok = text[i..tok_end].clone()
+        i = skip_spaces(bytes, tok_end, bytes.len)
+        if (tok == "-o" || tok == "--option") && i < bytes.len && bytes[i] != '-' {
+            let val_end = next_token_end(bytes, i, bytes.len)
+            i = skip_spaces(bytes, val_end, bytes.len)
+        }
+    }
+    i
+}
+
+priv fn apt_verb_at(lower: str, found: u64) -> str {
+    let at = skip_apt_options(lower, found + "apt-get".len())
+    let bytes: [u8] = lower
+    let end = next_token_end(bytes, at, bytes.len)
+    if end <= at { return "" }
+    lower[at..end].clone()
 }
 
 priv fn command_has_apt(script: str, verb: str) -> bool {
@@ -740,16 +887,8 @@ priv fn command_has_apt(script: str, verb: str) -> bool {
         let found = try { lower.find_from(needle, i)? } catch {
             NotFound => return false,
         }
-        let after = found + needle.len()
-        let rest = lower[after..lower.len()].clone()
-        let trimmed = rest.trim_start()
-        if trimmed.starts_with(verb) {
-            let end = verb.len()
-            if end == trimmed.len() || !is_word_char(trimmed.byte(end)) {
-                if found == 0 || !is_word_char(lower.byte(found - 1)) {
-                    return true
-                }
-            }
+        if found == 0 || !is_word_char(lower.byte(found - 1)) {
+            if apt_verb_at(lower, found) == verb { return true }
         }
         i = found + 1
     }
@@ -764,23 +903,18 @@ priv fn apt_install_missing_recommends(script: str) -> bool {
         let found = try { lower.find_from(needle, i)? } catch {
             NotFound => return false,
         }
-        let after = found + needle.len()
-        let rest = lower[after..lower.len()].clone()
-        let trimmed = rest.trim_start()
-        if trimmed.starts_with("install") {
-            let end = "install".len()
-            if (end == trimmed.len() || !is_word_char(trimmed.byte(end))) && (found == 0 || !is_word_char(lower.byte(found - 1))) {
-                let cmd_end = trimmed.len()
-                let seps = ["&&", "||", ";", "\n"]
-                for sep in seps {
-                    if trimmed.contains(sep) {
-                        let at = trimmed.find(sep) ?? trimmed.len()
-                        if at < cmd_end { cmd_end = at }
-                    }
+        if (found == 0 || !is_word_char(lower.byte(found - 1))) && apt_verb_at(lower, found) == "install" {
+            let rest = lower[found..lower.len()].clone()
+            let cmd_end = rest.len()
+            let seps = ["&&", "||", ";", "\n"]
+            for sep in seps {
+                if rest.contains(sep) {
+                    let at = rest.find(sep) ?? rest.len()
+                    if at < cmd_end { cmd_end = at }
                 }
-                let cmd = trimmed[0..cmd_end].clone()
-                if !cmd.contains("--no-install-recommends") { return true }
             }
+            let cmd = rest[0..cmd_end].clone()
+            if !cmd.contains("--no-install-recommends") { return true }
         }
         i = found + 1
     }
@@ -897,7 +1031,8 @@ priv fn rule_findings(file: str, source: str, doc: Document) -> Vec<bcheck.diag.
         }
         if kind == "RUN" {
             let script = run_script(instr)
-            if has_word(script, "cd") {
+            let commands = run_command_text(instr)
+            if invokes_command(commands, "cd") {
                 diags.push(finding(file, "docker.no-cd-in-run", .Warning, source, instr.keyword_start, instr.keyword_end, "RUN uses cd; use WORKDIR instead", .None))
             }
             if apt_install_missing_recommends(script) {
@@ -909,7 +1044,7 @@ priv fn rule_findings(file: str, source: str, doc: Document) -> Vec<bcheck.diag.
             if pip_install_without_cache_flag(script) && !pip_no_cache && !has_cache_mount(instr.logical) {
                 diags.push(finding(file, "docker.pip-no-cache", .Warning, source, instr.keyword_start, instr.keyword_end, "pip install is missing --no-cache-dir", .None))
             }
-            if has_word(script, "sudo") {
+            if invokes_command(commands, "sudo") {
                 diags.push(finding(file, "docker.sudo", .Warning, source, instr.keyword_start, instr.keyword_end, "RUN uses sudo", .None))
             }
         }

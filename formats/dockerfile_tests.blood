@@ -66,12 +66,36 @@ test "ADD of a local file is prefer-copy but urls and archives stay quiet" {
     assert !ids(check("add-ok.Dockerfile", ok)).contains("docker.prefer-copy")
 }
 
+test "flagged JSON ADD keeps urls and archives quiet and still flags local files" {
+    let urls = "FROM alpine:3.20\nADD --chown=1000:1000 [\"https://example.com/a.txt\", \"/tmp/a.txt\"]\n"
+    assert !ids(check("add-json-url.Dockerfile", urls)).contains("docker.prefer-copy")
+    let archive = "FROM alpine:3.20\nADD --chmod=644 [\"archive.tar.gz\", \"/src\"]\n"
+    assert !ids(check("add-json-archive.Dockerfile", archive)).contains("docker.prefer-copy")
+    let local = "FROM alpine:3.20\nADD --chown=1000:1000 [\"app.conf\", \"/etc/app.conf\"]\n"
+    let diags = of_rule(check("add-json-local.Dockerfile", local), "docker.prefer-copy")
+    assert diags.len() == 1
+    assert diags[0].span.line == 2
+}
+
 test "RUN cd is flagged without matching substrings" {
     let src = "FROM alpine:3.20\nRUN cd /tmp && echo abcd\nRUN echo gcd\nRUN echo ok && cd /app\n"
     let diags = of_rule(check("cd.Dockerfile", src), "docker.no-cd-in-run")
     assert diags.len() == 2
     assert diags[0].span.line == 2
     assert diags[1].span.line == 4
+}
+
+test "quoted cd and sudo stay quiet while command-position uses still flag" {
+    let quoted = "FROM alpine:3.20\nRUN echo \"cd /tmp\"\nRUN echo 'cd /tmp'\nRUN echo \"sudo\"\n"
+    let quoted_ids = ids(check("quoted.Dockerfile", quoted))
+    assert !quoted_ids.contains("docker.no-cd-in-run")
+    assert !quoted_ids.contains("docker.sudo")
+    let flagged = "FROM alpine:3.20\nRUN cd /app && make\nRUN sudo apt-get update && rm -rf /var/lib/apt/lists/*\n"
+    let flagged_ids = ids(check("cmd.Dockerfile", flagged))
+    assert flagged_ids.contains("docker.no-cd-in-run")
+    assert flagged_ids.contains("docker.sudo")
+    let exec = "FROM alpine:3.20\nRUN [\"sh\", \"-c\", \"cd /app && ls\"]\n"
+    assert ids(check("exec.Dockerfile", exec)).contains("docker.no-cd-in-run")
 }
 
 test "apt-get rules flag missing recommends and leftover lists" {
@@ -83,6 +107,19 @@ test "apt-get rules flag missing recommends and leftover lists" {
     assert lists.len() == 2
     assert lists[0].span.line == 2
     assert lists[1].span.line == 3
+}
+
+test "apt-get options before the verb are still recognized" {
+    let install_y = "FROM debian:bookworm\nRUN apt-get -y install curl\n"
+    let y_ids = ids(check("apt-y.Dockerfile", install_y))
+    assert y_ids.contains("docker.apt-no-recommends")
+    assert y_ids.contains("docker.apt-clean-lists")
+    let install_yes = "FROM debian:bookworm\nRUN apt-get --yes install curl\n"
+    let yes_ids = ids(check("apt-yes.Dockerfile", install_yes))
+    assert yes_ids.contains("docker.apt-no-recommends")
+    assert yes_ids.contains("docker.apt-clean-lists")
+    let update_qq = "FROM debian:bookworm\nRUN apt-get -qq update\n"
+    assert ids(check("apt-qq.Dockerfile", update_qq)).contains("docker.apt-clean-lists")
 }
 
 test "pip install requires no-cache unless env or cache mount" {
