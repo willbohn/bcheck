@@ -168,6 +168,26 @@ test "check --fix rewrites markdown trailing whitespace" {
     }
 }
 
+test "indented markdown code is left unchanged by check, fmt, and --fix" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let t = std.test.TempDir.with_prefix("bcheck-md-indent")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("indent.md")?
+        let src = "Para\n\n    keep trailing  \n\n\n    still code\n"
+        std.sys.write_text(path, src)?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", path.clone()]) == 0
+            assert run_args(["fmt", "--check", path.clone()]) == 0
+            assert run_args(["check", "--fix", path.clone()]) == 0
+            assert std.sys.Fs.read_text(path)? == src
+            assert run_args(["fmt", "--write", path.clone()]) == 0
+            assert std.sys.Fs.read_text(path)? == src
+        }
+    }
+}
+
 test "fmt check and write markdown" {
     provide { std.sys.Host } {
         let lock = cli_lock()?

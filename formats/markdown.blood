@@ -90,17 +90,27 @@ priv fn covers_line(ranges: Vec<Range>, line_start: u64, content_end: u64) -> bo
     false
 }
 
-priv fn skip_indent_and_quotes(bytes: [u8], start: u64, end: u64) -> u64 {
+priv fn skip_spaces_upto(bytes: [u8], start: u64, end: u64, limit: u64) -> u64 {
     let i = start
     let spaces: u64 = 0
-    while i < end && spaces < 3 && bytes[i] == ' ' {
+    while i < end && spaces < limit && bytes[i] == ' ' {
         i += 1
         spaces += 1
     }
-    while i < end && (bytes[i] == '>' || bytes[i] == ' ') {
-        i += 1
-    }
     i
+}
+
+priv fn skip_indent_and_quotes(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    loop {
+        i = skip_spaces_upto(bytes, i, end, 3)
+        if i < end && bytes[i] == '>' {
+            i += 1
+            if i < end && bytes[i] == ' ' { i += 1 }
+            continue
+        }
+        return i
+    }
 }
 
 priv fn fence_run(bytes: [u8], i: u64, end: u64) -> (u8, u64) {
@@ -268,8 +278,8 @@ priv fn trailing_findings(file: str, source: str, analysis: Analysis) -> Vec<bch
                 if e > line_start && bytes[e - 1] == '\r' { e - 1 } else { e }
             }
             let skip_fm = analysis.has_frontmatter && line_start < analysis.frontmatter.end
-            let skip_fence = covers_line(analysis.fences, line_start, content_end)
-            if !skip_fm && !skip_fence {
+            let skip_code = covers_line(analysis.code, line_start, content_end)
+            if !skip_fm && !skip_code {
                 let (bad, trim) = trailing_kind(bytes, line_start, content_end)
                 if bad {
                     let edit = bcheck.diag.TextEdit { start: trim, end: content_end, replacement: "" }
@@ -309,8 +319,8 @@ priv fn blank_findings(file: str, source: str, analysis: Analysis) -> Vec<bcheck
                 if e > line_start && bytes[e - 1] == '\r' { e - 1 } else { e }
             }
             let skip_fm = analysis.has_frontmatter && line_start < analysis.frontmatter.end
-            let skip_fence = covers_line(analysis.fences, line_start, content_end)
-            if skip_fm || skip_fence {
+            let skip_code = covers_line(analysis.code, line_start, content_end)
+            if skip_fm || skip_code {
                 blanks = 0
             } else if line_is_blank(bytes, line_start, content_end) {
                 blanks += 1
@@ -561,8 +571,8 @@ pub fn format(text: str) -> str {
                 if e > line_start && bytes[e - 1] == '\r' { e - 1 } else { e }
             }
             let skip_fm = analysis.has_frontmatter && line_start < analysis.frontmatter.end
-            let skip_fence = covers_line(analysis.fences, line_start, content_end)
-            if skip_fm || skip_fence {
+            let skip_code = covers_line(analysis.code, line_start, content_end)
+            if skip_fm || skip_code {
                 blanks = 0
                 if content_end > line_start {
                     out.push(text[line_start..content_end])

@@ -43,6 +43,23 @@ test "fenced code without a language is flagged and closing fences stay quiet" {
     assert diags[0].span.line == 1
 }
 
+test "indented code that looks like a fence is not md.fenced-code-language" {
+    let indented = "    ```rust\n    code\n"
+    assert !ids(check("indent.md", indented)).contains("md.fenced-code-language")
+    let quoted = ">     ```\n>     code\n"
+    assert !ids(check("quote.md", quoted)).contains("md.fenced-code-language")
+    let three = "   ```\ncode\n   ```\n"
+    let diags = check("three.md", three).filter({ d => d.rule_id == "md.fenced-code-language" })
+    assert diags.len() == 1
+    assert diags[0].span.line == 1
+}
+
+test "indented code blocks keep trailing spaces and blank lines" {
+    let src = "Para\n\n    keep trailing  \n\n\n    still code\n"
+    assert check("indent-keep.md", src).len() == 0
+    assert format(src) == src
+}
+
 test "trailing spaces allow a two-space hard break and flag other cases" {
     let src = "keep two spaces  \nbad one \nbad three   \n  \n"
     let diags = check("t.md", src).filter({ d => d.rule_id == "md.no-trailing-spaces" })
