@@ -51,6 +51,9 @@ jobs:
       - name: Dogfood workflow check
         run: ./bcheck check .github/workflows/ci.yml
 
+      - name: Dogfood Markdown check
+        run: ./bcheck check README.md
+
       - name: Smoke-test SARIF
         run: |
           ./bcheck --version
@@ -114,4 +117,22 @@ jobs:
           ids = {rule["id"] for rule in rules}
           assert "gha.unpinned-action" in ids
           assert any(result["ruleId"] == "gha.unpinned-action" for result in results)
+          PY
+          set +e
+          ./bcheck check --format sarif testdata/markdown/bare-url.md > sarif-md.json
+          code=$?
+          set -e
+          test "$code" -eq 1
+          python3 - << 'PY'
+          import json
+          log = json.load(open("sarif-md.json"))
+          assert log["version"] == "2.1.0"
+          run = log["runs"][0]
+          rules = run["tool"]["driver"]["rules"]
+          results = run["results"]
+          assert isinstance(rules, list) and len(rules) > 0
+          assert isinstance(results, list) and len(results) > 0
+          ids = {rule["id"] for rule in rules}
+          assert "md.no-bare-url" in ids
+          assert any(result["ruleId"] == "md.no-bare-url" for result in results)
           PY

@@ -128,6 +128,98 @@ test "check yaml and gha fixtures exit 0 or 1" {
     }
 }
 
+test "check markdown fixtures and sarif output" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "testdata/markdown/clean.md"]) == 0
+            assert run_args(["check", "README.md"]) == 0
+            assert run_args(["check", "--format", "text", "testdata/markdown/clean.md"]) == 0
+            assert run_args(["check", "--format", "compact", "testdata/markdown/heading-increment.md"]) == 1
+            let compact = std.sys.Stdio.Capture.stdout_text()?
+            assert compact.contains("md.heading-increment")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_args(["check", "--format", "json", "testdata/markdown/multiple-h1.md"]) == 1
+            let json_out = std.sys.Stdio.Capture.stdout_text()?
+            assert json_out.contains("md.single-h1")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_args(["check", "--format", "sarif", "testdata/markdown/bare-url.md"]) == 1
+            let sarif = std.sys.Stdio.Capture.stdout_text()?
+            assert sarif.contains("\"id\":\"md.no-bare-url\"")
+            assert sarif.contains("\"ruleId\":\"md.no-bare-url\"")
+            assert sarif.contains("\"name\":\"MdNoBareUrl\"")
+        }
+    }
+}
+
+test "check --fix rewrites markdown trailing whitespace" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let t = std.test.TempDir.with_prefix("bcheck-md-fix")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("note.md")?
+        std.sys.write_text(path, "# Title\n\nHello \n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "--fix", path.clone()]) == 0
+            assert std.sys.Fs.read_text(path)? == "# Title\n\nHello\n"
+        }
+    }
+}
+
+test "indented markdown code is left unchanged by check, fmt, and --fix" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let t = std.test.TempDir.with_prefix("bcheck-md-indent")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("indent.md")?
+        let src = "Para\n\n    keep trailing  \n\n\n    still code\n"
+        std.sys.write_text(path, src)?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", path.clone()]) == 0
+            assert run_args(["fmt", "--check", path.clone()]) == 0
+            assert run_args(["check", "--fix", path.clone()]) == 0
+            assert std.sys.Fs.read_text(path)? == src
+            assert run_args(["fmt", "--write", path.clone()]) == 0
+            assert std.sys.Fs.read_text(path)? == src
+        }
+    }
+}
+
+test "fmt check and write markdown" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let t = std.test.TempDir.with_prefix("bcheck-fmt-md")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("note.md")?
+        std.sys.write_text(path, "# Title\n\n\nBody \n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["fmt", "--check", path.clone()]) == 1
+            assert run_args(["fmt", "--write", path.clone()]) == 0
+            assert std.sys.Fs.read_text(path)? == "# Title\n\nBody\n"
+            assert run_args(["fmt", "--check", path]) == 0
+        }
+    }
+}
+
+test "disable filters md.heading-increment" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let had = std.sys.Fs.exists(".bcheck.toml")?
+        if !had {
+            std.sys.write_text(".bcheck.toml", "disable = [\"md.heading-increment\"]\n")?
+            defer std.sys.Fs.remove(".bcheck.toml")?
+            provide { std.sys.Stdio.Capture } {
+                assert run_args(["check", "testdata/markdown/heading-increment.md"]) == 0
+            }
+        }
+    }
+}
+
 test "check disable filters json.duplicate-key" {
     provide { std.sys.Host } {
         let lock = cli_lock()?

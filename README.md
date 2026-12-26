@@ -4,7 +4,7 @@ Single-binary formatter and linter for YAML, TOML, JSON, Markdown, GitHub Action
 
 ## Status
 
-v0.1 is in progress. JSON, TOML, YAML, and GitHub Actions formatters, validators, and lint rules are implemented. Markdown and Dockerfiles are discovered but not yet checked or rewritten.
+v0.1 is in progress. JSON, TOML, YAML, GitHub Actions, and Markdown formatters, validators, and lint rules are implemented. Dockerfiles are discovered but not yet checked or rewritten.
 
 ## Install
 
@@ -17,7 +17,7 @@ blood build bcheck.main -o ./bcheck
 ## Usage
 
 ```sh
-bcheck check [--format tty|compact|json|sarif] [PATHS...]
+bcheck check [--format tty|compact|text|json|sarif] [--fix] [PATHS...]
 bcheck fmt [--check|--write|--diff] [PATHS...]
 bcheck --version
 bcheck --help

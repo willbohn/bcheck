@@ -8,8 +8,10 @@ pub const VERSION: str = "0.1.0"
 priv enum Cmd {
     @cli.Command(help: "Report findings in PATHS (default: .)")
     Check {
-        @cli.Command(long: "format", last_wins: true, default: "tty", value_name: "FMT", help: "Output format: tty, compact, json, or sarif")
+        @cli.Command(long: "format", last_wins: true, default: "tty", value_name: "FMT", help: "Output format: tty, compact, text, json, or sarif")
         format: str,
+        @cli.Command(help: "Apply safe fixes before reporting remaining findings")
+        fix: bool,
         @cli.Command(positional: true, value_name: "PATH", help: "Files or directories to scan")
         paths: Vec<str>,
     },
@@ -80,7 +82,8 @@ priv fn check_file(found: bcheck.walk.Found, text: str) -> Vec<bcheck.diag.Diagn
         .Toml => bcheck.toml_fmt.check(found.path, text),
         .Yaml => bcheck.yaml_fmt.check(found.path, text),
         .GitHubActions => bcheck.gha.check(found.path, text),
-        .Markdown | .Dockerfile => [],
+        .Markdown => bcheck.markdown.check(found.path, text),
+        .Dockerfile => [],
     }
 }
 
@@ -110,12 +113,24 @@ priv fn format_file(format: bcheck.walk.Format, text: str) -> str fails { Format
                 err => fail FormatError { message: err.msg.clone() },
             }
         },
-        .Markdown | .Dockerfile => text.clone(),
+        .Markdown => bcheck.markdown.format(text),
+        .Dockerfile => text.clone(),
     }
 }
 
-priv fn run_check(format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let format = bcheck.diag.OutputFormat.parse(format_name) ?? return usage("bcheck: unknown --format (expected tty, compact, json, or sarif)")
+priv fn apply_fix(found: bcheck.walk.Found, text: str) -> str needs { std.sys.Fs } {
+    let after = try { format_file(found.format, text)? } catch {
+        FormatError { .. } => return text.clone(),
+    }
+    if after == text { return text.clone() }
+    try { std.sys.Fs.write_atomic(found.path, after)? } catch {
+        std.sys.IoError { .. } => return text.clone(),
+    }
+    after
+}
+
+priv fn run_check(format_name: str, fix: bool, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let format = bcheck.diag.OutputFormat.parse(format_name) ?? return usage("bcheck: unknown --format (expected tty, compact, text, json, or sarif)")
     let cfg = try { load_config()? } catch {
         ConfigError.Io { path } => return io_error(path),
         ConfigError.Parse { path, message } => return usage("bcheck: $path: $message"),
@@ -131,7 +146,8 @@ priv fn run_check(format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, s
             std.sys.IoError { .. } => return io_error(found.path),
             std.Malformed { .. } => return usage("bcheck: ${found.path}: not valid UTF-8"),
         }
-        diags.append_move(check_file(found, text))
+        let current = if fix { apply_fix(found, text) } else { text }
+        diags.append_move(check_file(found, current))
     }
     let kept = cfg.keep(move diags)
     bcheck.diag.sort(mut kept)
@@ -224,7 +240,7 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         },
     }
     match cmd {
-        .Check { format, paths } => run_check(format, paths),
+        .Check { format, fix, paths } => run_check(format, fix, paths),
         .Fmt { check, write, diff, paths } => run_fmt(check, write, diff, paths),
     }
 }

@@ -1,0 +1,633 @@
+/// Markdown linter and formatter (`md.heading-increment`, `md.single-h1`,
+/// `md.fenced-code-language`, `md.no-trailing-spaces`, `md.no-multiple-blanks`,
+/// `md.no-bare-url`, `md.format`). Structural analysis uses `pkg/md` events so
+/// fenced code, indented code, inline spans, and YAML frontmatter stay quiet.
+namespace bcheck.markdown
+
+@derive(Copy, Eq)
+priv struct Range {
+    priv start: u64
+    priv end: u64
+}
+
+@derive(Copy, Eq)
+priv struct HeadingHit {
+    priv level: u64
+    priv start: u64
+    priv end: u64
+}
+
+priv struct Analysis {
+    priv frontmatter: Range
+    priv has_frontmatter: bool
+    priv fences: Vec<Range>
+    priv code: Vec<Range>
+    priv headings: Vec<HeadingHit>
+    priv missing_lang: Vec<Range>
+}
+
+priv fn finding(
+    file: str,
+    rule_id: str,
+    severity: bcheck.diag.Severity,
+    source: str,
+    start: u64,
+    end: u64,
+    message: str,
+    fix: Option<bcheck.diag.TextEdit>,
+) -> bcheck.diag.Diagnostic {
+    bcheck.diag.Diagnostic {
+        file: file.clone(),
+        rule_id: rule_id.clone(),
+        severity,
+        span: bcheck.diag.Span.from_source(source, start, end),
+        message: message.clone(),
+        fix: fix.clone(),
+    }
+}
+
+priv fn syntax_end(source: str, at: u64) -> u64 {
+    if at < source.len() { at + 1 } else { at }
+}
+
+priv fn first_diff(before: str, after: str) -> u64 {
+    let n = if before.len() < after.len() { before.len() } else { after.len() }
+    let i: u64 = 0
+    while i < n {
+        if before.byte(i) != after.byte(i) { return i }
+        i += 1
+    }
+    if before.len() != after.len() { n } else { 0 }
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn bytes_to_str(data: [u8]) -> str {
+    let owned = std.bytes.Bytes.new()
+    owned.push_bytes(data)
+    owned.into_str_lossy()
+}
+
+priv fn line_content_end(bytes: [u8], start: u64, nl: u64) -> u64 {
+    let end = nl
+    if end > start && bytes[end - 1] == '\r' { end -= 1 }
+    end
+}
+
+priv fn in_range(ranges: Vec<Range>, at: u64) -> bool {
+    for r in ranges {
+        if at >= r.start && at < r.end { return true }
+        if r.start == r.end && at == r.start { return true }
+    }
+    false
+}
+
+priv fn covers_line(ranges: Vec<Range>, line_start: u64, content_end: u64) -> bool {
+    if in_range(ranges, line_start) { return true }
+    if content_end > line_start && in_range(ranges, content_end - 1) { return true }
+    false
+}
+
+priv fn skip_spaces_upto(bytes: [u8], start: u64, end: u64, limit: u64) -> u64 {
+    let i = start
+    let spaces: u64 = 0
+    while i < end && spaces < limit && bytes[i] == ' ' {
+        i += 1
+        spaces += 1
+    }
+    i
+}
+
+priv fn skip_indent_and_quotes(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    loop {
+        i = skip_spaces_upto(bytes, i, end, 3)
+        if i < end && bytes[i] == '>' {
+            i += 1
+            if i < end && bytes[i] == ' ' { i += 1 }
+            continue
+        }
+        return i
+    }
+}
+
+priv fn fence_run(bytes: [u8], i: u64, end: u64) -> (u8, u64) {
+    if i >= end { return (0, 0) }
+    let ch = bytes[i]
+    if ch != '`' && ch != '~' { return (0, 0) }
+    let n: u64 = 0
+    let at = i
+    while at < end && bytes[at] == ch {
+        at += 1
+        n += 1
+    }
+    if n >= 3 { (ch, n) } else { (0, 0) }
+}
+
+priv fn looks_like_fence(source: str, span: Range) -> bool {
+    let bytes: [u8] = source
+    if span.start >= bytes.len { return false }
+    let end = if span.end < bytes.len { span.end } else { bytes.len }
+    let i = skip_indent_and_quotes(bytes, span.start, end)
+    let (_, n) = fence_run(bytes, i, end)
+    n >= 3
+}
+
+priv fn fence_open_span(source: str, span: Range) -> Range {
+    let bytes: [u8] = source
+    let end = if span.end < bytes.len { span.end } else { bytes.len }
+    let i = span.start
+    while i < end && bytes[i] != '\n' {
+        i += 1
+    }
+    let content_end = line_content_end(bytes, span.start, i)
+    Range { start: span.start, end: content_end }
+}
+
+priv fn frontmatter_range(source: str) -> (bool, Range) {
+    let bytes: [u8] = source
+    if bytes.len < 3 { return (false, Range { start: 0, end: 0 }) }
+    let first_nl: u64 = 0
+    while first_nl < bytes.len && bytes[first_nl] != '\n' {
+        first_nl += 1
+    }
+    let first_end = line_content_end(bytes, 0, first_nl)
+    if first_end != 3 { return (false, Range { start: 0, end: 0 }) }
+    if bytes[0] != '-' || bytes[1] != '-' || bytes[2] != '-' { return (false, Range { start: 0, end: 0 }) }
+    if first_nl >= bytes.len { return (false, Range { start: 0, end: 0 }) }
+    let line_start = first_nl + 1
+    while line_start <= bytes.len {
+        let nl = line_start
+        while nl < bytes.len && bytes[nl] != '\n' {
+            nl += 1
+        }
+        let content_end = if nl < bytes.len { line_content_end(bytes, line_start, nl) } else {
+            let e = bytes.len
+            if e > line_start && bytes[e - 1] == '\r' { e - 1 } else { e }
+        }
+        if content_end == line_start + 3 && bytes[line_start] == '-' && bytes[line_start + 1] == '-' && bytes[line_start + 2] == '-' {
+            let close_end = if nl < bytes.len { nl + 1 } else { bytes.len }
+            return (true, Range { start: 0, end: close_end })
+        }
+        if nl >= bytes.len { break }
+        line_start = nl + 1
+    }
+    (false, Range { start: 0, end: 0 })
+}
+
+priv fn info_missing(info: md.Span, text: [u8]) -> bool {
+    let raw = bytes_to_str(info.slice(text))
+    raw.trim().is_empty()
+}
+
+priv fn shift_range(span: md.Span, offset: u64) -> Range {
+    Range { start: span.start + offset, end: span.end + offset }
+}
+
+priv fn analyze(source: str) -> Analysis {
+    let (has_fm, fm) = frontmatter_range(source)
+    let body_at = if has_fm { fm.end } else { 0 }
+    let body = if body_at < source.len() { source[body_at..source.len()].clone() } else { "" }
+    let fences: Vec<Range> = []
+    let code: Vec<Range> = []
+    let headings: Vec<HeadingHit> = []
+    let missing_lang: Vec<Range> = []
+    if !body.is_empty() {
+        md.parse_events(body, .CommonMark) { batch, mut _inlines =>
+            let n = batch.events.len
+            for i in 0..n {
+                let src = if i < batch.sources.len { shift_range(batch.sources[i], body_at) } else { Range { start: body_at, end: body_at } }
+                match batch.events[i] {
+                    .Heading { level, .. } => {
+                        headings.push(HeadingHit { level, start: src.start, end: src.end })
+                    },
+                    .Code { info, .. } => {
+                        code.push(src)
+                        if looks_like_fence(source, src) {
+                            fences.push(src)
+                            if info_missing(info, batch.text) {
+                                missing_lang.push(fence_open_span(source, src))
+                            }
+                        }
+                    },
+                    .Quote { .. } | .EndQuote { .. } | .EndList { .. } | .Item { .. } | .EndItem | .Para { .. } | .Rule | .Raw { .. } | .Table { .. } => (),
+                }
+            }
+        }
+    }
+    Analysis { frontmatter: fm, has_frontmatter: has_fm, fences, code, headings, missing_lang }
+}
+
+priv fn heading_findings(file: str, source: str, headings: Vec<HeadingHit>) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let prev: u64 = 0
+    let h1s: u64 = 0
+    for h in headings {
+        if prev > 0 && h.level > prev + 1 {
+            let msg = "heading level jumps from h$prev to h${h.level}"
+            diags.push(finding(file, "md.heading-increment", .Warning, source, h.start, syntax_end(source, h.start), msg, .None))
+        }
+        if h.level == 1 {
+            h1s += 1
+            if h1s > 1 {
+                diags.push(finding(file, "md.single-h1", .Warning, source, h.start, syntax_end(source, h.start), "multiple H1 headings in one file", .None))
+            }
+        }
+        prev = h.level
+    }
+    diags
+}
+
+priv fn fence_findings(file: str, source: str, missing: Vec<Range>) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    for span in missing {
+        let end = if span.end > span.start { span.end } else { syntax_end(source, span.start) }
+        diags.push(finding(file, "md.fenced-code-language", .Warning, source, span.start, end, "fenced code block is missing a language tag", .None))
+    }
+    diags
+}
+
+priv fn trailing_kind(bytes: [u8], start: u64, content_end: u64) -> (bool, u64) {
+    if content_end <= start { return (false, content_end) }
+    let trim = content_end
+    let saw_tab = false
+    while trim > start && is_space(bytes[trim - 1]) {
+        if bytes[trim - 1] == '\t' { saw_tab = true }
+        trim -= 1
+    }
+    if trim == content_end { return (false, content_end) }
+    if trim == start { return (true, start) }
+    if saw_tab { return (true, trim) }
+    let spaces = content_end - trim
+    if spaces == 2 { (false, content_end) } else { (true, trim) }
+}
+
+priv fn trailing_findings(file: str, source: str, analysis: Analysis) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let bytes: [u8] = source
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            let content_end = if at_nl { line_content_end(bytes, line_start, i) } else {
+                let e = i
+                if e > line_start && bytes[e - 1] == '\r' { e - 1 } else { e }
+            }
+            let skip_fm = analysis.has_frontmatter && line_start < analysis.frontmatter.end
+            let skip_code = covers_line(analysis.code, line_start, content_end)
+            if !skip_fm && !skip_code {
+                let (bad, trim) = trailing_kind(bytes, line_start, content_end)
+                if bad {
+                    let edit = bcheck.diag.TextEdit { start: trim, end: content_end, replacement: "" }
+                    diags.push(finding(file, "md.no-trailing-spaces", .Warning, source, trim, content_end, "trailing whitespace", .Some(edit)))
+                }
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    diags
+}
+
+priv fn line_is_blank(bytes: [u8], start: u64, content_end: u64) -> bool {
+    let i = start
+    while i < content_end {
+        if !is_space(bytes[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn blank_findings(file: str, source: str, analysis: Analysis) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let bytes: [u8] = source
+    let line_start: u64 = 0
+    let i: u64 = 0
+    let blanks: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            if at_end && line_start >= bytes.len { break }
+            let content_end = if at_nl { line_content_end(bytes, line_start, i) } else {
+                let e = i
+                if e > line_start && bytes[e - 1] == '\r' { e - 1 } else { e }
+            }
+            let skip_fm = analysis.has_frontmatter && line_start < analysis.frontmatter.end
+            let skip_code = covers_line(analysis.code, line_start, content_end)
+            if skip_fm || skip_code {
+                blanks = 0
+            } else if line_is_blank(bytes, line_start, content_end) {
+                blanks += 1
+                if blanks > 1 {
+                    let line_end = if at_nl { i + 1 } else { i }
+                    let edit = bcheck.diag.TextEdit { start: line_start, end: line_end, replacement: "" }
+                    diags.push(finding(file, "md.no-multiple-blanks", .Warning, source, line_start, syntax_end(source, line_start), "multiple consecutive blank lines", .Some(edit)))
+                }
+            } else {
+                blanks = 0
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    diags
+}
+
+priv fn is_url_stop(b: u8) -> bool {
+    if b <= ' ' { return true }
+    b == '<' || b == '>' || b == '"' || b == '\'' || b == '`'
+}
+
+priv fn trim_url_end(bytes: [u8], start: u64, end: u64) -> u64 {
+    let at = end
+    while at > start {
+        let b = bytes[at - 1]
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == ']' {
+            at -= 1
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn starts_http(bytes: [u8], i: u64, end: u64) -> bool {
+    if i + 7 <= end && bytes[i] == 'h' && bytes[i + 1] == 't' && bytes[i + 2] == 't' && bytes[i + 3] == 'p' && bytes[i + 4] == ':' && bytes[i + 5] == '/' && bytes[i + 6] == '/' {
+        return true
+    }
+    i + 8 <= end && bytes[i] == 'h' && bytes[i + 1] == 't' && bytes[i + 2] == 't' && bytes[i + 3] == 'p' && bytes[i + 4] == 's' && bytes[i + 5] == ':' && bytes[i + 6] == '/' && bytes[i + 7] == '/'
+}
+
+priv fn skip_inline_code(bytes: [u8], i: u64, end: u64) -> u64 {
+    if i >= end || bytes[i] != '`' { return i }
+    let n: u64 = 0
+    let at = i
+    while at < end && bytes[at] == '`' {
+        at += 1
+        n += 1
+    }
+    let search = at
+    while search < end {
+        if bytes[search] == '`' {
+            let m: u64 = 0
+            let k = search
+            while k < end && bytes[k] == '`' {
+                k += 1
+                m += 1
+            }
+            if m == n { return k }
+            search = k
+        } else {
+            search += 1
+        }
+    }
+    at
+}
+
+priv fn skip_autolink(bytes: [u8], i: u64, end: u64) -> u64 {
+    if i >= end || bytes[i] != '<' { return i }
+    let close = i + 1
+    while close < end && bytes[close] != '>' && bytes[close] != '\n' {
+        close += 1
+    }
+    if close >= end || bytes[close] != '>' { return i }
+    let inner = bytes[i + 1..close]
+    if md.is_angle_autolink(inner) { close + 1 } else { i }
+}
+
+priv fn skip_link_dest(bytes: [u8], i: u64, end: u64) -> u64 {
+    if i + 1 >= end || bytes[i] != ']' || bytes[i + 1] != '(' { return i }
+    let at = i + 2
+    let depth: u64 = 1
+    while at < end && bytes[at] != '\n' {
+        if bytes[at] == '(' { depth += 1 }
+        if bytes[at] == ')' {
+            depth -= 1
+            if depth == 0 { return at + 1 }
+        }
+        at += 1
+    }
+    i
+}
+
+priv fn is_ref_def_line(bytes: [u8], start: u64, content_end: u64) -> bool {
+    let i = start
+    let spaces: u64 = 0
+    while i < content_end && spaces < 3 && bytes[i] == ' ' {
+        i += 1
+        spaces += 1
+    }
+    if i >= content_end || bytes[i] != '[' { return false }
+    i += 1
+    let closed = false
+    while i < content_end {
+        if bytes[i] == ']' {
+            closed = true
+            i += 1
+            break
+        }
+        i += 1
+    }
+    closed && i < content_end && bytes[i] == ':'
+}
+
+priv fn url_findings(file: str, source: str, analysis: Analysis) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let bytes: [u8] = source
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            if at_end && line_start >= bytes.len { break }
+            let content_end = if at_nl { line_content_end(bytes, line_start, i) } else {
+                let e = i
+                if e > line_start && bytes[e - 1] == '\r' { e - 1 } else { e }
+            }
+            let skip_fm = analysis.has_frontmatter && line_start < analysis.frontmatter.end
+            let skip_code = covers_line(analysis.code, line_start, content_end)
+            if !skip_fm && !skip_code && !is_ref_def_line(bytes, line_start, content_end) {
+                let at = line_start
+                while at < content_end {
+                    if bytes[at] == '`' {
+                        let next = skip_inline_code(bytes, at, content_end)
+                        at = if next > at { next } else { at + 1 }
+                        continue
+                    }
+                    if bytes[at] == '<' {
+                        let next = skip_autolink(bytes, at, content_end)
+                        if next > at {
+                            at = next
+                            continue
+                        }
+                    }
+                    if bytes[at] == ']' {
+                        let next = skip_link_dest(bytes, at, content_end)
+                        if next > at {
+                            at = next
+                            continue
+                        }
+                    }
+                    if starts_http(bytes, at, content_end) {
+                        let url_end = at
+                        while url_end < content_end && !is_url_stop(bytes[url_end]) {
+                            url_end += 1
+                        }
+                        let trimmed = trim_url_end(bytes, at, url_end)
+                        if trimmed > at {
+                            diags.push(finding(file, "md.no-bare-url", .Warning, source, at, trimmed, "bare URL; use a Markdown link or autolink", .None))
+                        }
+                        at = if url_end > at { url_end } else { at + 1 }
+                        continue
+                    }
+                    at += 1
+                }
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    diags
+}
+
+priv fn detect_newline(source: str) -> str {
+    if source.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+priv fn format_line_content(source: str, start: u64, content_end: u64) -> str {
+    let bytes: [u8] = source
+    let trim = content_end
+    while trim > start && bytes[trim - 1] == '\t' {
+        trim -= 1
+    }
+    let spaces_end = trim
+    while trim > start && bytes[trim - 1] == ' ' {
+        trim -= 1
+    }
+    if trim == start {
+        return ""
+    }
+    let spaces = spaces_end - trim
+    if spaces == 2 && spaces_end == content_end {
+        return source[start..content_end].clone()
+    }
+    if spaces == 2 && spaces_end < content_end {
+        return source[start..spaces_end].clone()
+    }
+    source[start..trim].clone()
+}
+
+priv fn strip_trailing_blank_lines(text: str) -> str {
+    let bytes: [u8] = text
+    if bytes.len == 0 { return text.clone() }
+    let end = bytes.len
+    while end > 0 {
+        if bytes[end - 1] == '\n' {
+            end -= 1
+            if end > 0 && bytes[end - 1] == '\r' { end -= 1 }
+        }
+        let line_start = end
+        while line_start > 0 && bytes[line_start - 1] != '\n' {
+            line_start -= 1
+        }
+        let content_end = end
+        if content_end == line_start {
+            end = line_start
+            if end == 0 { return "" }
+            continue
+        }
+        break
+    }
+    if end == bytes.len { return text.clone() }
+    text[0..end].clone()
+}
+
+/// Deterministic Markdown rewrite: trailing whitespace, collapsed blank lines, and a final newline.
+pub fn format(text: str) -> str {
+    if text.is_empty() { return text.clone() }
+    let analysis = analyze(text)
+    let bytes: [u8] = text
+    let out = std.text.with_capacity(text.len())
+    let line_start: u64 = 0
+    let i: u64 = 0
+    let blanks: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            if at_end && line_start >= bytes.len { break }
+            let crlf = at_nl && i > line_start && bytes[i - 1] == '\r'
+            let content_end = if at_nl { line_content_end(bytes, line_start, i) } else {
+                let e = i
+                if e > line_start && bytes[e - 1] == '\r' { e - 1 } else { e }
+            }
+            let skip_fm = analysis.has_frontmatter && line_start < analysis.frontmatter.end
+            let skip_code = covers_line(analysis.code, line_start, content_end)
+            if skip_fm || skip_code {
+                blanks = 0
+                if content_end > line_start {
+                    out.push(text[line_start..content_end])
+                } else if !at_nl && content_end < i {
+                    out.push("\r")
+                }
+                if at_nl {
+                    if crlf { out.push("\r\n") } else { out.push("\n") }
+                } else if content_end < i {
+                    out.push("\r")
+                }
+            } else if line_is_blank(bytes, line_start, content_end) {
+                blanks += 1
+                if blanks == 1 {
+                    if at_nl {
+                        if crlf { out.push("\r\n") } else { out.push("\n") }
+                    }
+                }
+            } else {
+                blanks = 0
+                out.push(format_line_content(text, line_start, content_end))
+                if at_nl {
+                    if crlf { out.push("\r\n") } else { out.push("\n") }
+                } else if content_end < i {
+                    out.push("\r")
+                }
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    let collapsed = strip_trailing_blank_lines(out)
+    if collapsed.is_empty() { return collapsed }
+    let nl = detect_newline(text)
+    if collapsed.ends_with(nl) { return collapsed }
+    if collapsed.ends_with("\n") || collapsed.ends_with("\r") { return collapsed }
+    let finished = collapsed.clone()
+    finished.push(nl)
+    finished
+}
+
+/// Lint one Markdown document.
+pub fn check(file: str, source: str) -> Vec<bcheck.diag.Diagnostic> {
+    let analysis = analyze(source)
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    diags.append_move(heading_findings(file, source, analysis.headings))
+    diags.append_move(fence_findings(file, source, analysis.missing_lang))
+    diags.append_move(trailing_findings(file, source, analysis))
+    diags.append_move(blank_findings(file, source, analysis))
+    diags.append_move(url_findings(file, source, analysis))
+    let formatted = format(source)
+    if formatted != source {
+        let at = first_diff(source, formatted)
+        diags.push(finding(file, "md.format", .Warning, source, at, syntax_end(source, at), "file differs from formatted Markdown", .None))
+    }
+    diags
+}

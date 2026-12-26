@@ -110,6 +110,7 @@ priv fn fallback_rule(id: str, severity: bcheck.diag.Severity) -> bcheck.diag.Ru
         short_description: id.clone(),
         help_uri: "",
         default_severity: severity,
+        fixable: false,
     }
 }
 
