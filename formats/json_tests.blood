@@ -45,6 +45,16 @@ test "duplicate keys report the second key at any depth" {
     assert nested_dup[0].span.line == 2
 }
 
+test "escaped duplicate keys compare decoded names" {
+    let unicode = check("u.json", "{\"a\": 1, \"\\u0061\": 2}\n")
+    let unicode_dups = unicode.filter({ d => d.rule_id == "json.duplicate-key" })
+    assert unicode_dups.len() == 1
+    assert unicode_dups[0].message.contains("a")
+    let escaped = check("e.json", "{\"a\\\"b\": 1, \"a\\\"b\": 2}\n")
+    let escaped_dups = escaped.filter({ d => d.rule_id == "json.duplicate-key" })
+    assert escaped_dups.len() == 1
+}
+
 test "duplicate-key ignores keys inside strings and sibling objects" {
     let strings = check("s.json", "{\"a\":\"\\\"a\\\":1\",\"b\":2}\n")
     assert !ids(strings).contains("json.duplicate-key")

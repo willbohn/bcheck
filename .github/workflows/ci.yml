@@ -45,6 +45,7 @@ jobs:
           blood check
           blood test
           blood lint
+          blood lint --dead --entry bcheck.main
           blood build bcheck.main -o ./bcheck
 
       - name: Smoke-test SARIF

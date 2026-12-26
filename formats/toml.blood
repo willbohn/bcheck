@@ -211,6 +211,9 @@ priv fn trailing_whitespace(file: str, source: str) -> Vec<bcheck.diag.Diagnosti
         let at_nl = !at_end && bytes[i] == '\n'
         if at_end || at_nl {
             let line_end = i
+            if at_nl && line_end > line_start && bytes[line_end - 1] == '\r' {
+                line_end -= 1
+            }
             let trim = line_end
             while trim > line_start && (bytes[trim - 1] == ' ' || bytes[trim - 1] == '\t') {
                 trim -= 1

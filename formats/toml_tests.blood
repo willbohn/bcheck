@@ -55,6 +55,28 @@ test "trailing whitespace is reported outside multiline strings" {
     assert !ids(multi_diags).contains("toml.trailing-whitespace")
 }
 
+test "crlf trailing whitespace is reported and clean crlf lines stay quiet" {
+    let assign = "name = \"bcheck\"  \r\nok = true\r\n"
+    let assign_diags = check("crlf.toml", assign).filter({ d => d.rule_id == "toml.trailing-whitespace" })
+    assert assign_diags.len() == 1
+    assert assign_diags[0].span.line == 1
+    assert assign_diags[0].span.start == 15
+    assert assign_diags[0].span.end == 17
+    let comment = "# comment  \r\nok = true\r\n"
+    let comment_diags = check("c.toml", comment).filter({ d => d.rule_id == "toml.trailing-whitespace" })
+    assert comment_diags.len() == 1
+    assert comment_diags[0].span.line == 1
+    assert comment_diags[0].span.start == 9
+    assert comment_diags[0].span.end == 11
+    let clean = "name = \"bcheck\"\r\nok = true\r\n"
+    assert !ids(check("clean.toml", clean)).contains("toml.trailing-whitespace")
+    let multi = "basic = \"\"\"\r\nhello   \r\nworld\r\n\"\"\"\r\nliteral = '''\r\nkeep\ttabs  \r\n'''\r\n"
+    let formatted = format(multi)?
+    assert !ids(check("m.toml", formatted)).contains("toml.trailing-whitespace")
+    let raw_multi = check("raw.toml", multi).filter({ d => d.rule_id == "toml.trailing-whitespace" })
+    assert raw_multi.len() == 0
+}
+
 test "repo fixtures cover cargo, pyproject, comments, invalid toml, and multiline strings" {
     provide { std.sys.Host } {
         let cargo = read_fixture("tests/fixtures/toml/Cargo.toml")?

@@ -1,5 +1,9 @@
 namespace bcheck
 
+priv fn cli_lock() -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock_path("/tmp/bcheck-cli-cwd-config")?
+}
+
 test "help and version exit 0" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         assert run_args(["--help"]) == 0
@@ -22,13 +26,19 @@ test "unknown format exits 2" {
 }
 
 test "missing path exits 2" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
-        assert run_args(["check", "definitely-missing-bcheck-path"]) == 2
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "definitely-missing-bcheck-path"]) == 2
+        }
     }
 }
 
 test "check on a yaml file exits 0 with no findings" {
     provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let t = std.test.TempDir.with_prefix("bcheck-cli")?
         defer std.test.TempDir.close_quiet(move t)
         let path = t.join("a.yml")?
@@ -53,9 +63,12 @@ test "check on a yaml file exits 0 with no findings" {
 
 test "wrong-typed config keys exit 2" {
     provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let had = std.sys.Fs.exists(".bcheck.toml")?
         if !had {
             std.sys.write_text(".bcheck.toml", "exclude = \"vendor/**\"\n")?
+            defer std.sys.Fs.remove(".bcheck.toml")?
             provide { std.sys.Stdio.Capture } {
                 assert run_args(["check", "README.md"]) == 2
             }
@@ -63,7 +76,6 @@ test "wrong-typed config keys exit 2" {
             provide { std.sys.Stdio.Capture } {
                 assert run_args(["check", "README.md"]) == 2
             }
-            std.sys.Fs.remove(".bcheck.toml")?
         }
     }
 }
@@ -76,6 +88,8 @@ test "fmt rejects combined mode flags" {
 
 test "check json and toml fixtures exit 0 or 1" {
     provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         provide { std.sys.Stdio.Capture } {
             assert run_args(["check", "tests/fixtures/json/package.json"]) == 0
             assert run_args(["check", "tests/fixtures/toml/Cargo.toml"]) == 0
@@ -91,6 +105,8 @@ test "check json and toml fixtures exit 0 or 1" {
 
 test "check disable filters json.duplicate-key" {
     provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let had = std.sys.Fs.exists(".bcheck.toml")?
         if !had {
             std.sys.write_text(".bcheck.toml", "disable = [\"json.duplicate-key\"]\n")?
@@ -104,6 +120,8 @@ test "check disable filters json.duplicate-key" {
 
 test "check sarif includes registry metadata for real findings" {
     provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         provide { std.sys.Stdio.Capture } {
             assert run_args(["check", "--format", "sarif", "tests/fixtures/json/duplicate-key.json"]) == 1
             let out = std.sys.Stdio.Capture.stdout_text()?
@@ -119,6 +137,8 @@ test "check sarif includes registry metadata for real findings" {
 
 test "fmt check, diff, and write json and toml" {
     provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let t = std.test.TempDir.with_prefix("bcheck-fmt")?
         defer std.test.TempDir.close_quiet(move t)
         let json_path = t.join("data.json")?
@@ -150,6 +170,8 @@ test "fmt check, diff, and write json and toml" {
 
 test "exclude skips json fixtures" {
     provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let had = std.sys.Fs.exists(".bcheck.toml")?
         if !had {
             std.sys.write_text(".bcheck.toml", "exclude = [\"duplicate-key.json\"]\n")?
