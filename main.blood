@@ -227,8 +227,15 @@ priv fn run_fmt(check: bool, write: bool, diff: bool, paths: Vec<str>) -> u8 nee
     if failed || ((check || diff) && changed) { 1 } else { 0 }
 }
 
+priv fn wants_version(args: Vec<str>) -> bool {
+    args.len() == 1 && (args[0] == "--version" || args[0] == "-V")
+}
+
 /// Run `bcheck` with an explicit argument list (`std.os.args()` form).
 pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if wants_version(args) {
+        return write_stdout("bcheck $VERSION\n")
+    }
     let cmd = try { cli.parse_versioned<Cmd>("bcheck", VERSION, args)? } catch {
         u => {
             if u.code == 0 {
