@@ -103,6 +103,31 @@ test "check json and toml fixtures exit 0 or 1" {
     }
 }
 
+test "check yaml and gha fixtures exit 0 or 1" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "tests/fixtures/yaml/clean.yml"]) == 0
+            assert run_args(["check", "tests/fixtures/gha/.github/workflows/clean.yml"]) == 0
+            assert run_args(["check", ".github/workflows/ci.yml"]) == 0
+            assert run_args(["check", "--format", "compact", "tests/fixtures/yaml/duplicate-key.yml"]) == 1
+            let compact = std.sys.Stdio.Capture.stdout_text()?
+            assert compact.contains("yaml.duplicate-key")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_args(["check", "tests/fixtures/yaml/syntax.yml"]) == 1
+            assert run_args(["check", "--format", "compact", "tests/fixtures/gha/.github/workflows/unpinned-action.yml"]) == 1
+            let gha = std.sys.Stdio.Capture.stdout_text()?
+            assert gha.contains("gha.unpinned-action")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_args(["check", "--format", "sarif", "tests/fixtures/gha/.github/workflows/script-injection.yml"]) == 1
+            let sarif = std.sys.Stdio.Capture.stdout_text()?
+            assert sarif.contains("\"id\":\"gha.script-injection\"")
+            assert sarif.contains("\"ruleId\":\"gha.script-injection\"")
+        }
+    }
+}
+
 test "check disable filters json.duplicate-key" {
     provide { std.sys.Host } {
         let lock = cli_lock()?
@@ -164,6 +189,42 @@ test "fmt check, diff, and write json and toml" {
             assert std.sys.Fs.read_text(bad_path)? == "{\"a\":1,}"
             let err = std.sys.Stdio.Capture.stderr_text()?
             assert err.contains("bad.json")
+        }
+    }
+}
+
+test "fmt check, diff, and write yaml and workflows" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let t = std.test.TempDir.with_prefix("bcheck-fmt-yaml")?
+        defer std.test.TempDir.close_quiet(move t)
+        let yaml_path = t.join("data.yml")?
+        std.sys.Fs.make_dir_all(t.join(".github/workflows")?)?
+        let wf_path = t.join(".github/workflows/ci.yml")?
+        let bad_path = t.join("bad.yml")?
+        std.sys.write_text(yaml_path, "# keep\nname: bcheck  \n")?
+        std.sys.write_text(wf_path, "on: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok  \n")?
+        std.sys.write_text(bad_path, "name: [unterminated\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["fmt", "--check", yaml_path.clone()]) == 1
+            assert run_args(["fmt", "--diff", yaml_path.clone()]) == 1
+            let diff = std.sys.Stdio.Capture.stdout_text()?
+            assert diff.contains("--- a/")
+            assert diff.contains("-name: bcheck")
+            assert diff.contains("+name: bcheck")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_args(["fmt", "--write", yaml_path.clone()]) == 0
+            assert std.sys.Fs.read_text(yaml_path)? == "# keep\nname: bcheck\n"
+            assert run_args(["fmt", "--check", yaml_path]) == 0
+            assert run_args(["fmt", "--write", wf_path.clone()]) == 0
+            let wf_text = std.sys.Fs.read_text(wf_path)?
+            assert wf_text.contains("echo ok\n")
+            assert !wf_text.contains("echo ok  ")
+            assert run_args(["fmt", "--check", bad_path.clone()]) == 1
+            assert std.sys.Fs.read_text(bad_path)? == "name: [unterminated\n"
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("bad.yml")
         }
     }
 }

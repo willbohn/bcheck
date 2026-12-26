@@ -1,0 +1,263 @@
+namespace bcheck.gha
+
+fn ids(diags: Vec<bcheck.diag.Diagnostic>) -> Vec<str> {
+    [d.rule_id.clone() for d in diags]
+}
+
+fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+test "clean workflow with top-level on and pinned checkout has no findings" {
+    let src = "name: ci\n\non:\n  push:\n\npermissions:\n  contents: read\n\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - run: echo ok\n"
+    assert check("clean.yml", src).len() == 0
+}
+
+test "missing permissions warns unless every job declares permissions" {
+    let missing = "on: push\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n"
+    assert ids(check("m.yml", missing)).contains("gha.missing-permissions")
+    let jobs = "on: push\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n    steps:\n      - run: echo ok\n"
+    assert !ids(check("j.yml", jobs)).contains("gha.missing-permissions")
+}
+
+test "unpinned third-party actions warn and local or docker uses are ignored" {
+    let src = "on: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v4\n      - uses: ./local\n      - uses: docker://alpine:3.20\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n"
+    let diags = check("u.yml", src).filter({ d => d.rule_id == "gha.unpinned-action" })
+    assert diags.len() == 1
+    assert diags[0].message.contains("actions/checkout@v4")
+}
+
+test "pull_request_target checkout of untrusted head is an error" {
+    let bad = r"on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+"
+    assert ids(check("p.yml", bad)).contains("gha.pull-request-target-checkout")
+    let also_ref = r"on:
+  pull_request_target:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+"
+    assert ids(check("r.yml", also_ref)).contains("gha.pull-request-target-checkout")
+    let safe = r"on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+"
+    assert !ids(check("s.yml", safe)).contains("gha.pull-request-target-checkout")
+    let head_ref = r"on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.head_ref }}
+"
+    assert ids(check("h.yml", head_ref)).contains("gha.pull-request-target-checkout")
+    let bracket_ref = r"on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github['head_ref'] }}
+"
+    assert ids(check("hb.yml", bracket_ref)).contains("gha.pull-request-target-checkout")
+}
+
+test "script injection and deprecated commands are reported from run scripts" {
+    let inject = r#"on: issues
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "${{ github.event.issue.title }}"
+"#
+    assert ids(check("i.yml", inject)).contains("gha.script-injection")
+    let body = r"on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.event.pull_request.body }}
+"
+    assert ids(check("b.yml", body)).contains("gha.script-injection")
+    let commits = r"on: push
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.event.commits[0].message }}
+"
+    assert ids(check("c.yml", commits)).contains("gha.script-injection")
+    let safe = r"on: push
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.sha }}
+"
+    assert !ids(check("ok.yml", safe)).contains("gha.script-injection")
+    let env_indirect = r"on: issues
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          TITLE: ${{ github.event.issue.title }}
+        run: echo $TITLE
+"
+    assert !ids(check("env.yml", env_indirect)).contains("gha.script-injection")
+    let head_ref_run = r"on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.head_ref }}
+"
+    assert ids(check("hr.yml", head_ref_run)).contains("gha.script-injection")
+    let bracket = r"on: issues
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.event['issue']['title'] }}
+"
+    assert ids(check("br.yml", bracket)).contains("gha.script-injection")
+    let label = r"on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.event.pull_request.head.label }}
+"
+    assert ids(check("lb.yml", label)).contains("gha.script-injection")
+    let author = r"on: push
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.event.head_commit.author.email }}
+      - run: echo ${{ github.event.commits[0].author.name }}
+"
+    assert ids(check("au.yml", author)).contains("gha.script-injection")
+    let pages = r"on: gollum
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ${{ github.event.pages[0].page_name }}
+"
+    assert ids(check("pg.yml", pages)).contains("gha.script-injection")
+    let deprecated = "on: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo \"::set-output name=x::1\"\n"
+    assert ids(check("d.yml", deprecated)).contains("gha.deprecated-command")
+    let save = "on: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo \"::save-state name=x::1\"\n"
+    assert ids(check("sv.yml", save)).contains("gha.deprecated-command")
+}
+
+test "invalid needs reports unknown jobs, self-dependency, and cycles" {
+    let unknown = "on: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    needs: missing\n    steps:\n      - run: echo ok\n"
+    let unknown_diags = check("u.yml", unknown).filter({ d => d.rule_id == "gha.invalid-needs" })
+    assert unknown_diags.len() >= 1
+    assert unknown_diags[0].message.contains("missing")
+    let self_dep = "on: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    needs: test\n    steps:\n      - run: echo ok\n"
+    assert ids(check("s.yml", self_dep)).contains("gha.invalid-needs")
+    let cycle = "on: push\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    needs: [b]\n    steps:\n      - run: echo a\n  b:\n    runs-on: ubuntu-24.04\n    needs: [a]\n    steps:\n      - run: echo b\n"
+    let cycle_diags = check("c.yml", cycle).filter({ d => d.rule_id == "gha.invalid-needs" })
+    assert cycle_diags.len() >= 1
+    assert cycle_diags[0].message.contains("cycle")
+}
+
+test "gha diagnostic spans skip earlier comment lines" {
+    let uses_src = "on: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      # uses: actions/checkout@v4\n      - uses: actions/checkout@v4\n"
+    let uses_diags = check("uc.yml", uses_src).filter({ d => d.rule_id == "gha.unpinned-action" })
+    assert uses_diags.len() == 1
+    assert uses_diags[0].span.line == 9
+    let run_src = r"on: issues
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      # run: echo ${{ github.event.issue.title }}
+      - run: echo ${{ github.event.issue.title }}
+"
+    let run_diags = check("rc.yml", run_src).filter({ d => d.rule_id == "gha.script-injection" })
+    assert run_diags.len() == 1
+    assert run_diags[0].span.line == 9
+}
+
+test "gha formatter preserves comments and is idempotent" {
+    let src = "# keep\non: push\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok  \n"
+    let once = format(src)?
+    assert once.contains("# keep")
+    assert format(once)? == once
+}
+
+test "repo gha fixtures cover clean workflows and every security rule" {
+    provide { std.sys.Host } {
+        let clean = read_fixture("tests/fixtures/gha/.github/workflows/clean.yml")?
+        assert check("tests/fixtures/gha/.github/workflows/clean.yml", clean).len() == 0
+        let missing = read_fixture("tests/fixtures/gha/.github/workflows/missing-permissions.yml")?
+        assert ids(check("missing.yml", missing)).contains("gha.missing-permissions")
+        let unpinned = read_fixture("tests/fixtures/gha/.github/workflows/unpinned-action.yml")?
+        assert ids(check("unpinned.yml", unpinned)).contains("gha.unpinned-action")
+        let prt = read_fixture("tests/fixtures/gha/.github/workflows/pull-request-target-checkout.yml")?
+        assert ids(check("prt.yml", prt)).contains("gha.pull-request-target-checkout")
+        let inject = read_fixture("tests/fixtures/gha/.github/workflows/script-injection.yml")?
+        assert ids(check("inject.yml", inject)).contains("gha.script-injection")
+        let deprecated = read_fixture("tests/fixtures/gha/.github/workflows/deprecated-command.yml")?
+        assert ids(check("deprecated.yml", deprecated)).contains("gha.deprecated-command")
+        let needs = read_fixture("tests/fixtures/gha/.github/workflows/invalid-needs.yml")?
+        assert ids(check("needs.yml", needs)).contains("gha.invalid-needs")
+        let jobs = read_fixture("tests/fixtures/gha/.github/workflows/job-permissions.yml")?
+        assert check("jobs.yml", jobs).len() == 0
+    }
+}

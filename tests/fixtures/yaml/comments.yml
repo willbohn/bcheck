@@ -1,0 +1,4 @@
+# keep this comment
+name: bcheck
+nested:
+  value: 1  # inline

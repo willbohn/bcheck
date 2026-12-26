@@ -1,0 +1,5 @@
+flag: yes
+enabled: NO
+legacy: On
+answer: n
+quoted: "yes"

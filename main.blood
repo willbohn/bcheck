@@ -78,7 +78,9 @@ priv fn check_file(found: bcheck.walk.Found, text: str) -> Vec<bcheck.diag.Diagn
     match found.format {
         .Json => bcheck.json.check(found.path, text),
         .Toml => bcheck.toml_fmt.check(found.path, text),
-        .Yaml | .GitHubActions | .Markdown | .Dockerfile => [],
+        .Yaml => bcheck.yaml_fmt.check(found.path, text),
+        .GitHubActions => bcheck.gha.check(found.path, text),
+        .Markdown | .Dockerfile => [],
     }
 }
 
@@ -98,7 +100,17 @@ priv fn format_file(format: bcheck.walk.Format, text: str) -> str fails { Format
                 err => fail FormatError { message: err.msg.clone() },
             }
         },
-        .Yaml | .GitHubActions | .Markdown | .Dockerfile => text.clone(),
+        .Yaml => {
+            try { bcheck.yaml_fmt.format(text)? } catch {
+                err => fail FormatError { message: err.msg.clone() },
+            }
+        },
+        .GitHubActions => {
+            try { bcheck.gha.format(text)? } catch {
+                err => fail FormatError { message: err.msg.clone() },
+            }
+        },
+        .Markdown | .Dockerfile => text.clone(),
     }
 }
 

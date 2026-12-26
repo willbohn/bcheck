@@ -12,7 +12,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Clang
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -47,6 +47,9 @@ jobs:
           blood lint
           blood lint --dead --entry bcheck.main
           blood build bcheck.main -o ./bcheck
+
+      - name: Dogfood workflow check
+        run: ./bcheck check .github/workflows/ci.yml
 
       - name: Smoke-test SARIF
         run: |
@@ -93,4 +96,22 @@ jobs:
               region = result["locations"][0]["physicalLocation"]["region"]
               assert region["startLine"] >= 1
               assert region["startColumn"] >= 1
+          PY
+          set +e
+          ./bcheck check --format sarif tests/fixtures/gha/.github/workflows/unpinned-action.yml > sarif-gha.json
+          code=$?
+          set -e
+          test "$code" -eq 1
+          python3 - << 'PY'
+          import json
+          log = json.load(open("sarif-gha.json"))
+          assert log["version"] == "2.1.0"
+          run = log["runs"][0]
+          rules = run["tool"]["driver"]["rules"]
+          results = run["results"]
+          assert isinstance(rules, list) and len(rules) > 0
+          assert isinstance(results, list) and len(results) > 0
+          ids = {rule["id"] for rule in rules}
+          assert "gha.unpinned-action" in ids
+          assert any(result["ruleId"] == "gha.unpinned-action" for result in results)
           PY

@@ -1,0 +1,509 @@
+/// YAML formatter and lint rules (`yaml.syntax`, `yaml.duplicate-key`, `yaml.tab-indent`,
+/// `yaml.truthy`, `yaml.trailing-whitespace`, `yaml.format`).
+namespace bcheck.yaml_fmt
+
+priv fn parse_options() -> yaml.Options {
+    let opts = yaml.Options.default()
+    opts.allow_duplicate_keys = false
+    opts.validate_aliases = true
+    opts
+}
+
+priv fn finding(
+    file: str,
+    rule_id: str,
+    severity: bcheck.diag.Severity,
+    source: str,
+    start: u64,
+    end: u64,
+    message: str,
+) -> bcheck.diag.Diagnostic {
+    bcheck.diag.Diagnostic {
+        file: file.clone(),
+        rule_id: rule_id.clone(),
+        severity,
+        span: bcheck.diag.Span.from_source(source, start, end),
+        message: message.clone(),
+        fix: .None,
+    }
+}
+
+priv fn syntax_end(source: str, at: u64) -> u64 {
+    if at < source.len() { at + 1 } else { at }
+}
+
+priv fn first_diff(before: str, after: str) -> u64 {
+    let n = if before.len() < after.len() { before.len() } else { after.len() }
+    let i: u64 = 0
+    while i < n {
+        if before.byte(i) != after.byte(i) { return i }
+        i += 1
+    }
+    if before.len() != after.len() { n } else { 0 }
+}
+
+priv fn syntax_finding(file: str, source: str, err: yaml.Error) -> bcheck.diag.Diagnostic {
+    let span = bcheck.diag.Span.from_source(source, err.offset, syntax_end(source, err.offset))
+    bcheck.diag.Diagnostic {
+        file: file.clone(),
+        rule_id: "yaml.syntax",
+        severity: .Error,
+        span: bcheck.diag.Span {
+            start: span.start,
+            end: span.end,
+            line: err.line,
+            col: err.col,
+            end_line: span.end_line,
+            end_col: span.end_col,
+        },
+        message: err.msg.clone(),
+        fix: .None,
+    }
+}
+
+priv fn duplicate_finding(file: str, source: str, err: yaml.Error) -> bcheck.diag.Diagnostic {
+    let span = bcheck.diag.Span.from_source(source, err.offset, syntax_end(source, err.offset))
+    bcheck.diag.Diagnostic {
+        file: file.clone(),
+        rule_id: "yaml.duplicate-key",
+        severity: .Error,
+        span: bcheck.diag.Span {
+            start: span.start,
+            end: span.end,
+            line: err.line,
+            col: err.col,
+            end_line: span.end_line,
+            end_col: span.end_col,
+        },
+        message: err.msg.clone(),
+        fix: .None,
+    }
+}
+
+/// Parse a YAML 1.2.2 stream with duplicate keys and undefined aliases rejected.
+pub fn parse(text: str) -> yaml.Doc fails { yaml.Error } {
+    yaml.parse_all_with(text, parse_options())?
+}
+
+priv fn is_break(b: u8) -> bool {
+    b == '\n' || b == '\r'
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn line_content_end(bytes: [u8], start: u64, nl: u64) -> u64 {
+    let end = nl
+    if end > start && bytes[end - 1] == '\r' { end -= 1 }
+    end
+}
+
+priv fn indent_of(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && bytes[i] == ' ' {
+        i += 1
+    }
+    i - start
+}
+
+priv fn skip_spaces(bytes: [u8], i: u64, end: u64) -> u64 {
+    let at = i
+    while at < end && is_space(bytes[at]) {
+        at += 1
+    }
+    at
+}
+
+priv fn skip_quoted(bytes: [u8], i: u64, end: u64, quote: u8) -> u64 {
+    let at = i + 1
+    while at < end {
+        let b = bytes[at]
+        if quote == '"' && b == '\\' {
+            at += 1
+            if at < end { at += 1 }
+            continue
+        }
+        at += 1
+        if b == quote {
+            if quote == '\'' && at < end && bytes[at] == '\'' {
+                at += 1
+                continue
+            }
+            return at
+        }
+    }
+    at
+}
+
+priv fn is_block_header_tail(bytes: [u8], i: u64, end: u64) -> bool {
+    let at = i
+    if at >= end { return false }
+    if bytes[at] != '|' && bytes[at] != '>' { return false }
+    at += 1
+    let saw_chomp = false
+    while at < end {
+        let b = bytes[at]
+        if b >= '0' && b <= '9' {
+            if saw_chomp { return false }
+            at += 1
+            continue
+        }
+        if b == '+' || b == '-' {
+            if saw_chomp { return false }
+            saw_chomp = true
+            at += 1
+            continue
+        }
+        break
+    }
+    at = skip_spaces(bytes, at, end)
+    if at >= end { return true }
+    bytes[at] == '#'
+}
+
+priv fn line_opens_block(bytes: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b == '#' && (i == start || is_space(bytes[i - 1])) { return false }
+        if b == '"' || b == '\'' {
+            i = skip_quoted(bytes, i, end, b)
+            continue
+        }
+        if (b == '|' || b == '>') && is_block_header_tail(bytes, i, end) {
+            if i == start || is_space(bytes[i - 1]) || bytes[i - 1] == ':' || bytes[i - 1] == '-' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn mark_block_bodies(bytes: [u8]) -> Vec<bool> {
+    let inside = Vec.filled(bytes.len, false)
+    let in_block = false
+    let block_indent: u64 = 0
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            let content_end = if at_nl { line_content_end(bytes, line_start, i) } else { i }
+            let indent = indent_of(bytes, line_start, content_end)
+            let blank = skip_spaces(bytes, line_start, content_end) >= content_end
+            if in_block {
+                if blank || indent > block_indent {
+                    let k = line_start
+                    while k < content_end {
+                        inside[k] = true
+                        k += 1
+                    }
+                } else {
+                    in_block = false
+                }
+            }
+            if !in_block && line_opens_block(bytes, line_start, content_end) {
+                in_block = true
+                block_indent = indent
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    inside
+}
+
+priv fn tab_indent(file: str, source: str, inside: Vec<bool>) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let bytes: [u8] = source
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            let content_end = if at_nl { line_content_end(bytes, line_start, i) } else { i }
+            if line_start < inside.len() && inside[line_start] {
+                line_start = i + 1
+                if at_end { break }
+                i += 1
+                continue
+            }
+            let k = line_start
+            while k < content_end && is_space(bytes[k]) {
+                if bytes[k] == '\t' {
+                    diags.push(finding(file, "yaml.tab-indent", .Error, source, k, k + 1, "tab character used for indentation"))
+                    break
+                }
+                k += 1
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    diags
+}
+
+priv fn trailing_whitespace(file: str, source: str, inside: Vec<bool>) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let bytes: [u8] = source
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            let line_end = if at_nl { line_content_end(bytes, line_start, i) } else {
+                let e = i
+                if e > line_start && bytes[e - 1] == '\r' { e - 1 } else { e }
+            }
+            let trim = line_end
+            while trim > line_start && is_space(bytes[trim - 1]) {
+                trim -= 1
+            }
+            if trim < line_end && (trim >= inside.len() || !inside[trim]) {
+                diags.push(finding(file, "yaml.trailing-whitespace", .Warning, source, trim, line_end, "trailing whitespace"))
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    diags
+}
+
+priv fn truthy_word(word: str) -> bool {
+    let lower = std.text.ascii_lower_str(word)
+    lower == "yes" || lower == "no" || lower == "on" || lower == "off" || lower == "y" || lower == "n"
+}
+
+priv fn left_boundary(bytes: [u8], i: u64) -> bool {
+    if i == 0 { return true }
+    let b = bytes[i - 1]
+    is_space(b) || is_break(b) || b == ':' || b == ',' || b == '[' || b == '{' || b == '?'
+}
+
+priv fn right_boundary(bytes: [u8], i: u64) -> bool {
+    if i >= bytes.len { return true }
+    let b = bytes[i]
+    is_space(b) || is_break(b) || b == ':' || b == ',' || b == ']' || b == '}' || b == '#'
+}
+
+priv fn is_plain_char(b: u8) -> bool {
+    if is_space(b) || is_break(b) { return false }
+    if b == ':' || b == ',' || b == '[' || b == ']' || b == '{' || b == '}' || b == '#' { return false }
+    true
+}
+
+priv fn top_level_on_key(source: str, bytes: [u8], start: u64, word_start: u64, word_end: u64, allow_workflow_on: bool) -> bool {
+    if !allow_workflow_on { return false }
+    if indent_of(bytes, start, bytes.len) != 0 { return false }
+    if word_start != skip_spaces(bytes, start, bytes.len) { return false }
+    let word = std.text.ascii_lower_str(source[word_start..word_end].clone())
+    if word != "on" { return false }
+    let after = skip_spaces(bytes, word_end, bytes.len)
+    after < bytes.len && bytes[after] == ':'
+}
+
+
+priv fn truthy_scalars(file: str, source: str, inside: Vec<bool>, allow_workflow_on: bool) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let bytes: [u8] = source
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            let content_end = if at_nl { line_content_end(bytes, line_start, i) } else { i }
+            if !(line_start < inside.len() && inside[line_start]) {
+                scan_truthy_line(file, source, bytes, line_start, content_end, allow_workflow_on, mut diags)
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    diags
+}
+
+priv fn scan_truthy_line(
+    file: str,
+    source: str,
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    allow_workflow_on: bool,
+    mut diags: Vec<bcheck.diag.Diagnostic>,
+) {
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b == '#' && (i == start || is_space(bytes[i - 1])) { return }
+        if b == '"' || b == '\'' {
+            i = skip_quoted(bytes, i, end, b)
+            continue
+        }
+        if is_plain_char(b) && left_boundary(bytes, i) {
+            let word_start = i
+            while i < end && is_plain_char(bytes[i]) {
+                i += 1
+            }
+            if right_boundary(bytes, i) {
+                let word = source[word_start..i].clone()
+                if truthy_word(word) && !top_level_on_key(source, bytes, start, word_start, i, allow_workflow_on) {
+                    diags.push(finding(
+                        file,
+                        "yaml.truthy",
+                        .Warning,
+                        source,
+                        word_start,
+                        i,
+                        "unquoted YAML 1.1 truthy scalar \"$word\"",
+                    ))
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn detect_newline(source: str) -> str {
+    if source.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+priv fn strip_trailing_lines(source: str, inside: Vec<bool>) -> str {
+    let bytes: [u8] = source
+    let out = std.text.with_capacity(source.len())
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            let crlf = at_nl && i > line_start && bytes[i - 1] == '\r'
+            let content_end = if at_nl { line_content_end(bytes, line_start, i) } else {
+                let e = i
+                if e > line_start && bytes[e - 1] == '\r' { e - 1 } else { e }
+            }
+            let trim = content_end
+            let skip = line_start < inside.len() && inside[line_start]
+            if !skip {
+                while trim > line_start && is_space(bytes[trim - 1]) {
+                    trim -= 1
+                }
+            }
+            if trim > line_start {
+                out.push(source[line_start..trim])
+            }
+            if at_nl {
+                if crlf { out.push("\r\n") } else { out.push("\n") }
+            } else if content_end < i {
+                out.push("\r")
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    out
+}
+
+priv fn ensure_trailing_newline(text: str) -> str {
+    if text.is_empty() { return text.clone() }
+    let nl = detect_newline(text)
+    if text.ends_with(nl) { return text.clone() }
+    if text.ends_with("\n") || text.ends_with("\r") { return text.clone() }
+    let out = text.clone()
+    out.push(nl)
+    out
+}
+
+/// Comment-preserving YAML normalization: strip trailing whitespace and ensure a final newline.
+pub fn format(text: str) -> str fails { yaml.Error } {
+    let _ = parse(text)?
+    let bytes: [u8] = text
+    let inside = mark_block_bodies(bytes)
+    ensure_trailing_newline(strip_trailing_lines(text, inside))
+}
+
+priv fn parse_findings(file: str, source: str) -> (bool, Vec<bcheck.diag.Diagnostic>) {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    try {
+        let _ = parse(source)?
+        (true, diags)
+    } catch {
+        err => {
+            if err.kind is .DuplicateKey {
+                diags.push(duplicate_finding(file, source, err))
+            } else if err.kind is .InvalidTab {
+                diags.push(finding(
+                    file,
+                    "yaml.tab-indent",
+                    .Error,
+                    source,
+                    err.offset,
+                    syntax_end(source, err.offset),
+                    err.msg.clone(),
+                ))
+            } else {
+                diags.push(syntax_finding(file, source, err))
+            }
+            (false, diags)
+        },
+    }
+}
+
+priv fn already_has_tab(diags: Vec<bcheck.diag.Diagnostic>) -> bool {
+    for d in diags {
+        if d.rule_id == "yaml.tab-indent" { return true }
+    }
+    false
+}
+
+/// Lint one YAML document. `allow_workflow_on` skips top-level `on:` truthy findings.
+pub fn check_with(file: str, source: str, allow_workflow_on: bool) -> Vec<bcheck.diag.Diagnostic> {
+    let bytes: [u8] = source
+    let inside = mark_block_bodies(bytes)
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let tabs = tab_indent(file, source, inside)
+    diags.append_move(tabs)
+    let (syntax_ok, parsed) = parse_findings(file, source)
+    if syntax_ok {
+        diags.append_move(truthy_scalars(file, source, inside, allow_workflow_on))
+        let formatted = try { format(source)? } catch {
+            err => {
+                diags.push(syntax_finding(file, source, err))
+                diags.append_move(trailing_whitespace(file, source, inside))
+                return diags
+            },
+        }
+        if formatted != source {
+            let at = first_diff(source, formatted)
+            diags.push(finding(file, "yaml.format", .Warning, source, at, syntax_end(source, at), "file differs from formatted YAML"))
+        }
+    } else {
+        if already_has_tab(diags) {
+            let kept: Vec<bcheck.diag.Diagnostic> = []
+            for d in parsed {
+                if d.rule_id != "yaml.tab-indent" { kept.push(d.clone()) }
+            }
+            diags.append_move(kept)
+        } else {
+            diags.append_move(parsed)
+        }
+    }
+    diags.append_move(trailing_whitespace(file, source, inside))
+    diags
+}
+
+/// Lint one YAML document.
+pub fn check(file: str, source: str) -> Vec<bcheck.diag.Diagnostic> {
+    check_with(file, source, false)
+}
