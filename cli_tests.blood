@@ -1,5 +1,9 @@
 namespace bcheck
 
+priv fn cli_lock() -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock_path("/tmp/bcheck-cli-cwd-config")?
+}
+
 test "help and version exit 0" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         assert run_args(["--help"]) == 0
@@ -22,13 +26,19 @@ test "unknown format exits 2" {
 }
 
 test "missing path exits 2" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
-        assert run_args(["check", "definitely-missing-bcheck-path"]) == 2
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "definitely-missing-bcheck-path"]) == 2
+        }
     }
 }
 
 test "check on a yaml file exits 0 with no findings" {
     provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let t = std.test.TempDir.with_prefix("bcheck-cli")?
         defer std.test.TempDir.close_quiet(move t)
         let path = t.join("a.yml")?
@@ -53,9 +63,12 @@ test "check on a yaml file exits 0 with no findings" {
 
 test "wrong-typed config keys exit 2" {
     provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let had = std.sys.Fs.exists(".bcheck.toml")?
         if !had {
             std.sys.write_text(".bcheck.toml", "exclude = \"vendor/**\"\n")?
+            defer std.sys.Fs.remove(".bcheck.toml")?
             provide { std.sys.Stdio.Capture } {
                 assert run_args(["check", "README.md"]) == 2
             }
@@ -63,7 +76,6 @@ test "wrong-typed config keys exit 2" {
             provide { std.sys.Stdio.Capture } {
                 assert run_args(["check", "README.md"]) == 2
             }
-            std.sys.Fs.remove(".bcheck.toml")?
         }
     }
 }
@@ -71,5 +83,105 @@ test "wrong-typed config keys exit 2" {
 test "fmt rejects combined mode flags" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         assert run_args(["fmt", "--check", "--write"]) == 2
+    }
+}
+
+test "check json and toml fixtures exit 0 or 1" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "tests/fixtures/json/package.json"]) == 0
+            assert run_args(["check", "tests/fixtures/toml/Cargo.toml"]) == 0
+            assert run_args(["check", "--format", "compact", "tests/fixtures/json/duplicate-key.json"]) == 1
+            let compact = std.sys.Stdio.Capture.stdout_text()?
+            assert compact.contains("json.duplicate-key")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_args(["check", "tests/fixtures/json/trailing-comma.json"]) == 1
+            assert run_args(["check", "tests/fixtures/toml/invalid.toml"]) == 1
+        }
+    }
+}
+
+test "check disable filters json.duplicate-key" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let had = std.sys.Fs.exists(".bcheck.toml")?
+        if !had {
+            std.sys.write_text(".bcheck.toml", "disable = [\"json.duplicate-key\"]\n")?
+            defer std.sys.Fs.remove(".bcheck.toml")?
+            provide { std.sys.Stdio.Capture } {
+                assert run_args(["check", "tests/fixtures/json/duplicate-key.json"]) == 0
+            }
+        }
+    }
+}
+
+test "check sarif includes registry metadata for real findings" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "--format", "sarif", "tests/fixtures/json/duplicate-key.json"]) == 1
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"version\":\"2.1.0\"")
+            assert out.contains("\"id\":\"json.duplicate-key\"")
+            assert out.contains("\"name\":\"JsonDuplicateKey\"")
+            assert out.contains("Duplicate keys in a JSON object")
+            assert out.contains("\"ruleId\":\"json.duplicate-key\"")
+            assert !out.contains("helpUri")
+        }
+    }
+}
+
+test "fmt check, diff, and write json and toml" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let t = std.test.TempDir.with_prefix("bcheck-fmt")?
+        defer std.test.TempDir.close_quiet(move t)
+        let json_path = t.join("data.json")?
+        let toml_path = t.join("data.toml")?
+        let bad_path = t.join("bad.json")?
+        std.sys.write_text(json_path, "{\"a\":1}")?
+        std.sys.write_text(toml_path, "name=\"bcheck\"\n")?
+        std.sys.write_text(bad_path, "{\"a\":1,}")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["fmt", "--check", json_path.clone()]) == 1
+            assert run_args(["fmt", "--diff", json_path.clone()]) == 1
+            let diff = std.sys.Stdio.Capture.stdout_text()?
+            assert diff.contains("--- a/")
+            assert diff.contains("+  \"a\": 1")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_args(["fmt", "--write", json_path.clone()]) == 0
+            assert std.sys.Fs.read_text(json_path)? == "{\n  \"a\": 1\n}\n"
+            assert run_args(["fmt", "--check", json_path]) == 0
+            assert run_args(["fmt", "--write", toml_path.clone()]) == 0
+            let toml_text = std.sys.Fs.read_text(toml_path)?
+            assert toml_text.contains("name = \"bcheck\"")
+            assert run_args(["fmt", "--check", bad_path.clone()]) == 1
+            assert std.sys.Fs.read_text(bad_path)? == "{\"a\":1,}"
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("bad.json")
+        }
+    }
+}
+
+test "exclude skips json fixtures" {
+    provide { std.sys.Host } {
+        let lock = cli_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
+        let had = std.sys.Fs.exists(".bcheck.toml")?
+        if !had {
+            std.sys.write_text(".bcheck.toml", "exclude = [\"duplicate-key.json\"]\n")?
+            defer std.sys.Fs.remove(".bcheck.toml")?
+            provide { std.sys.Stdio.Capture } {
+                assert run_args(["check", "tests/fixtures/json"]) == 1
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert !out.contains("duplicate-key.json")
+                assert out.contains("trailing-comma.json")
+            }
+        }
     }
 }

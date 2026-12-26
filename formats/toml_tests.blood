@@ -1,0 +1,101 @@
+namespace bcheck.toml_fmt
+
+fn ids(diags: Vec<bcheck.diag.Diagnostic>) -> Vec<str> {
+    [d.rule_id.clone() for d in diags]
+}
+
+fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+test "syntax errors map toml.Error offsets to spans" {
+    let src = "name =\n"
+    let diags = check("bad.toml", src)
+    assert diags.len() >= 1
+    assert diags[0].rule_id == "toml.syntax"
+    let err = try {
+        toml.check_bytes_with(src, .V1_1)?
+        toml.Error { line: 0, col: 0, offset: 0, msg: "" }
+    } catch {
+        e => e,
+    }
+    assert diags[0].span.line == err.line
+    assert diags[0].span.col == err.col
+    assert diags[0].span.start == err.offset
+    assert diags[0].message == err.msg
+    assert !ids(diags).contains("toml.format")
+}
+
+test "formatter preserves comments and scalar spellings and is idempotent" {
+    let src = "# keep\nname=\"bcheck\"\ncount=0x10\n"
+    let once = format(src)?
+    assert once.contains("# keep")
+    assert once.contains("0x10")
+    assert once.contains("name = \"bcheck\"")
+    let twice = format(once)?
+    assert twice == once
+}
+
+test "format warning is emitted only when syntax passes" {
+    let ugly = check("u.toml", "name=\"bcheck\"\n")
+    assert ids(ugly).contains("toml.format")
+    let pretty = format("name=\"bcheck\"\n")?
+    assert check("ok.toml", pretty).len() == 0
+}
+
+test "trailing whitespace is reported outside multiline strings" {
+    let src = "name = \"bcheck\"  \nok = true\n"
+    let diags = check("t.toml", src)
+    let trailing = diags.filter({ d => d.rule_id == "toml.trailing-whitespace" })
+    assert trailing.len() == 1
+    assert trailing[0].span.line == 1
+    let multi = "basic = \"\"\"\nhello   \nworld\n\"\"\"\nliteral = '''\nkeep\ttabs  \n'''\n"
+    let formatted = format(multi)?
+    let multi_diags = check("m.toml", formatted)
+    assert !ids(multi_diags).contains("toml.trailing-whitespace")
+}
+
+test "crlf trailing whitespace is reported and clean crlf lines stay quiet" {
+    let assign = "name = \"bcheck\"  \r\nok = true\r\n"
+    let assign_diags = check("crlf.toml", assign).filter({ d => d.rule_id == "toml.trailing-whitespace" })
+    assert assign_diags.len() == 1
+    assert assign_diags[0].span.line == 1
+    assert assign_diags[0].span.start == 15
+    assert assign_diags[0].span.end == 17
+    let comment = "# comment  \r\nok = true\r\n"
+    let comment_diags = check("c.toml", comment).filter({ d => d.rule_id == "toml.trailing-whitespace" })
+    assert comment_diags.len() == 1
+    assert comment_diags[0].span.line == 1
+    assert comment_diags[0].span.start == 9
+    assert comment_diags[0].span.end == 11
+    let clean = "name = \"bcheck\"\r\nok = true\r\n"
+    assert !ids(check("clean.toml", clean)).contains("toml.trailing-whitespace")
+    let multi = "basic = \"\"\"\r\nhello   \r\nworld\r\n\"\"\"\r\nliteral = '''\r\nkeep\ttabs  \r\n'''\r\n"
+    let formatted = format(multi)?
+    assert !ids(check("m.toml", formatted)).contains("toml.trailing-whitespace")
+    let raw_multi = check("raw.toml", multi).filter({ d => d.rule_id == "toml.trailing-whitespace" })
+    assert raw_multi.len() == 0
+}
+
+test "repo fixtures cover cargo, pyproject, comments, invalid toml, and multiline strings" {
+    provide { std.sys.Host } {
+        let cargo = read_fixture("tests/fixtures/toml/Cargo.toml")?
+        assert check("tests/fixtures/toml/Cargo.toml", cargo).len() == 0
+        let py = read_fixture("tests/fixtures/toml/pyproject.toml")?
+        assert check("tests/fixtures/toml/pyproject.toml", py).len() == 0
+        let ugly = read_fixture("tests/fixtures/toml/unformatted.toml")?
+        let ugly_diags = check("tests/fixtures/toml/unformatted.toml", ugly)
+        assert ids(ugly_diags).contains("toml.format")
+        let formatted = format(ugly)?
+        assert formatted.contains("# Keep this comment.")
+        assert format(formatted)? == formatted
+        let invalid = read_fixture("tests/fixtures/toml/invalid.toml")?
+        let bad = check("tests/fixtures/toml/invalid.toml", invalid)
+        assert bad[0].rule_id == "toml.syntax"
+        let multi = read_fixture("tests/fixtures/toml/multiline.toml")?
+        let multi_diags = check("tests/fixtures/toml/multiline.toml", multi)
+        assert !ids(multi_diags).contains("toml.trailing-whitespace")
+        let trail = read_fixture("tests/fixtures/toml/trailing-whitespace.toml")?
+        assert ids(check("tests/fixtures/toml/trailing-whitespace.toml", trail)).contains("toml.trailing-whitespace")
+    }
+}

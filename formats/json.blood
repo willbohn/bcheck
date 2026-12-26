@@ -1,0 +1,186 @@
+/// JSON formatter and lint rules (`json.syntax`, `json.duplicate-key`, `json.format`).
+namespace bcheck.json
+
+priv const INDENT: u64 = 2
+
+priv fn pretty_options() -> std.json.PrettyOptions {
+    std.json.PrettyOptions { indent: INDENT, max_output: 0 }
+}
+
+priv fn finding(
+    file: str,
+    rule_id: str,
+    severity: bcheck.diag.Severity,
+    source: str,
+    start: u64,
+    end: u64,
+    message: str,
+) -> bcheck.diag.Diagnostic {
+    bcheck.diag.Diagnostic {
+        file: file.clone(),
+        rule_id: rule_id.clone(),
+        severity,
+        span: bcheck.diag.Span.from_source(source, start, end),
+        message: message.clone(),
+        fix: .None,
+    }
+}
+
+priv fn syntax_end(source: str, at: u64) -> u64 {
+    if at < source.len() { at + 1 } else { at }
+}
+
+priv fn syntax_finding(file: str, source: str, bad: std.json.Bad) -> bcheck.diag.Diagnostic {
+    finding(file, "json.syntax", .Error, source, bad.at, syntax_end(source, bad.at), bad.format())
+}
+
+priv fn first_diff(before: str, after: str) -> u64 {
+    let n = if before.len() < after.len() { before.len() } else { after.len() }
+    let i: u64 = 0
+    while i < n {
+        if before.byte(i) != after.byte(i) { return i }
+        i += 1
+    }
+    if before.len() != after.len() { n } else { 0 }
+}
+
+/// Canonical 2-space pretty JSON with a trailing newline.
+pub fn format(text: str) -> str fails { std.json.Bad } {
+    let pretty = std.json.format_pretty_with(text, pretty_options())?
+    pretty.push("\n")
+    pretty
+}
+
+priv fn skip_ws(bytes: [u8], i: u64) -> u64 {
+    let at = i
+    while at < bytes.len {
+        let b = bytes[at]
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { break }
+        at += 1
+    }
+    at
+}
+
+priv fn skip_string(bytes: [u8], i: u64) -> u64 {
+    let at = i
+    if at >= bytes.len || bytes[at] != '"' { return at }
+    at += 1
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == '\\' {
+            at += 1
+            if at < bytes.len { at += 1 }
+            continue
+        }
+        at += 1
+        if b == '"' { return at }
+    }
+    at
+}
+
+priv fn skip_scalar(bytes: [u8], i: u64) -> u64 {
+    let at = i
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' || b == ']' || b == '}' { break }
+        at += 1
+    }
+    at
+}
+
+priv fn decode_key(source: str, start: u64, end: u64) -> str {
+    try {
+        let quoted = source[start..end]
+        std.json.decode(quoted)?
+    } catch {
+        std.json.Bad { .. } => source[start..end].clone(),
+    }
+}
+
+priv fn scan_value(file: str, source: str, bytes: [u8], i: u64, mut diags: Vec<bcheck.diag.Diagnostic>) -> u64 {
+    let at = skip_ws(bytes, i)
+    if at >= bytes.len { return at }
+    let b = bytes[at]
+    if b == '{' { return scan_object(file, source, bytes, at, mut diags) }
+    if b == '[' { return scan_array(file, source, bytes, at, mut diags) }
+    if b == '"' { return skip_string(bytes, at) }
+    skip_scalar(bytes, at)
+}
+
+priv fn scan_array(file: str, source: str, bytes: [u8], i: u64, mut diags: Vec<bcheck.diag.Diagnostic>) -> u64 {
+    let at = i + 1
+    loop {
+        at = skip_ws(bytes, at)
+        if at >= bytes.len { return at }
+        if bytes[at] == ']' { return at + 1 }
+        at = scan_value(file, source, bytes, at, mut diags)
+        at = skip_ws(bytes, at)
+        if at < bytes.len && bytes[at] == ',' {
+            at += 1
+            continue
+        }
+        if at < bytes.len && bytes[at] == ']' { return at + 1 }
+        return at
+    }
+}
+
+priv fn scan_object(file: str, source: str, bytes: [u8], i: u64, mut diags: Vec<bcheck.diag.Diagnostic>) -> u64 {
+    let at = i + 1
+    let seen = Set.new()
+    loop {
+        at = skip_ws(bytes, at)
+        if at >= bytes.len { return at }
+        if bytes[at] == '}' { return at + 1 }
+        if bytes[at] != '"' { return at }
+        let key_start = at
+        let key_end = skip_string(bytes, at)
+        let key = decode_key(source, key_start, key_end)
+        if seen.contains(key.clone()) {
+            diags.push(finding(
+                file,
+                "json.duplicate-key",
+                .Error,
+                source,
+                key_start,
+                key_end,
+                "duplicate key \"$key\"",
+            ))
+        } else {
+            seen.insert(key)
+        }
+        at = skip_ws(bytes, key_end)
+        if at < bytes.len && bytes[at] == ':' { at += 1 }
+        at = scan_value(file, source, bytes, at, mut diags)
+        at = skip_ws(bytes, at)
+        if at < bytes.len && bytes[at] == ',' {
+            at += 1
+            continue
+        }
+        if at < bytes.len && bytes[at] == '}' { return at + 1 }
+        return at
+    }
+}
+
+priv fn duplicate_keys(file: str, source: str) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let bytes: [u8] = source
+    let _ = scan_value(file, source, bytes, 0, mut diags)
+    diags
+}
+
+/// Lint one JSON document. Format and duplicate-key findings are emitted only after syntax succeeds.
+pub fn check(file: str, source: str) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let formatted = try { format(source)? } catch {
+        bad => {
+            diags.push(syntax_finding(file, source, bad))
+            return diags
+        },
+    }
+    diags.append_move(duplicate_keys(file, source))
+    if formatted != source {
+        let at = first_diff(source, formatted)
+        diags.push(finding(file, "json.format", .Warning, source, at, syntax_end(source, at), "file differs from canonical formatted JSON"))
+    }
+    diags
+}

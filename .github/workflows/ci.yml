@@ -45,6 +45,7 @@ jobs:
           blood check
           blood test
           blood lint
+          blood lint --dead --entry bcheck.main
           blood build bcheck.main -o ./bcheck
 
       - name: Smoke-test SARIF
@@ -59,4 +60,37 @@ jobs:
           driver = log["runs"][0]["tool"]["driver"]
           assert driver["name"] == "bcheck"
           assert isinstance(log["runs"][0]["results"], list)
+          PY
+          set +e
+          ./bcheck check --format sarif tests/fixtures/json/duplicate-key.json > sarif-findings.json
+          code=$?
+          set -e
+          test "$code" -eq 1
+          python3 - << 'PY'
+          import json
+          log = json.load(open("sarif-findings.json"))
+          assert log["version"] == "2.1.0"
+          assert log["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
+          run = log["runs"][0]
+          driver = run["tool"]["driver"]
+          assert driver["name"] == "bcheck"
+          rules = driver["rules"]
+          results = run["results"]
+          assert isinstance(rules, list) and len(rules) > 0
+          assert isinstance(results, list) and len(results) > 0
+          ids = {rule["id"] for rule in rules}
+          assert "json.duplicate-key" in ids
+          for rule in rules:
+              assert rule["id"]
+              assert rule["name"]
+              assert rule["shortDescription"]["text"]
+              assert rule["defaultConfiguration"]["level"] in {"error", "warning", "note"}
+              assert "helpUri" not in rule
+          for result in results:
+              assert result["ruleId"] in ids
+              assert result["level"] in {"error", "warning", "note"}
+              assert result["message"]["text"]
+              region = result["locations"][0]["physicalLocation"]["region"]
+              assert region["startLine"] >= 1
+              assert region["startColumn"] >= 1
           PY

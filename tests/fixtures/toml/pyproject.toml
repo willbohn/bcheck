@@ -1,0 +1,10 @@
+# Build a Python package with setuptools.
+[project]
+name = "bcheck"
+version = "0.1.0"
+description = "Fixture project"
+requires-python = ">=3.11"
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"

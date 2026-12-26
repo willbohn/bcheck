@@ -1,0 +1,92 @@
+namespace bcheck.json
+
+fn ids(diags: Vec<bcheck.diag.Diagnostic>) -> Vec<str> {
+    [d.rule_id.clone() for d in diags]
+}
+
+fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+test "canonical pretty json is idempotent and ends with newline" {
+    let src = "{\"b\":1,\"a\":[true,null]}"
+    let once = format(src)?
+    assert once.ends_with("\n")
+    assert once.contains("\n  \"b\": 1")
+    let twice = format(once)?
+    assert twice == once
+}
+
+test "syntax errors cover trailing commas, comments, unquoted keys, bad escapes, and truncation" {
+    let trailing = check("t.json", "{\"a\":1,}")
+    assert trailing.len() == 1 && trailing[0].rule_id == "json.syntax"
+    assert trailing[0].span.line == 1 && trailing[0].span.col == 8
+    let comment = check("c.json", "{/*x*/\"a\":1}")
+    assert comment.len() == 1 && comment[0].rule_id == "json.syntax"
+    let unquoted = check("u.json", "{a:1}")
+    assert unquoted.len() == 1 && unquoted[0].rule_id == "json.syntax"
+    let escape = check("e.json", "\"\\x\"")
+    assert escape.len() == 1 && escape[0].rule_id == "json.syntax"
+    let truncated = check("z.json", "{\"a\":")
+    assert truncated.len() == 1 && truncated[0].rule_id == "json.syntax"
+    assert truncated[0].span.start == 5
+}
+
+test "duplicate keys report the second key at any depth" {
+    let src = "{\"a\":1,\"a\":2}"
+    let diags = check("d.json", src)
+    let dups = diags.filter({ d => d.rule_id == "json.duplicate-key" })
+    assert dups.len() == 1
+    assert dups[0].span.start == 7
+    assert dups[0].span.end == 10
+    let nested = check("n.json", "{\n  \"o\": {\"k\": 1, \"k\": 2}\n}\n")
+    let nested_dup = nested.filter({ d => d.rule_id == "json.duplicate-key" })
+    assert nested_dup.len() == 1
+    assert nested_dup[0].span.line == 2
+}
+
+test "escaped duplicate keys compare decoded names" {
+    let unicode = check("u.json", "{\"a\": 1, \"\\u0061\": 2}\n")
+    let unicode_dups = unicode.filter({ d => d.rule_id == "json.duplicate-key" })
+    assert unicode_dups.len() == 1
+    assert unicode_dups[0].message.contains("a")
+    let escaped = check("e.json", "{\"a\\\"b\": 1, \"a\\\"b\": 2}\n")
+    let escaped_dups = escaped.filter({ d => d.rule_id == "json.duplicate-key" })
+    assert escaped_dups.len() == 1
+}
+
+test "duplicate-key ignores keys inside strings and sibling objects" {
+    let strings = check("s.json", "{\"a\":\"\\\"a\\\":1\",\"b\":2}\n")
+    assert !ids(strings).contains("json.duplicate-key")
+    let siblings = format("{\"a\":{\"k\":1},\"b\":{\"k\":2}}")?
+    let diags = check("sib.json", siblings)
+    assert !ids(diags).contains("json.duplicate-key")
+}
+
+test "format warning is emitted only when syntax passes" {
+    let bad = check("bad.json", "{\"a\":1,}")
+    assert !ids(bad).contains("json.format")
+    let ugly = check("ugly.json", "{\"a\":1}")
+    assert ids(ugly).contains("json.format")
+    assert !ids(ugly).contains("json.syntax")
+    let pretty = format("{\"a\":1}")?
+    let clean = check("ok.json", pretty)
+    assert clean.len() == 0
+}
+
+test "fixture package.json is clean and trailing-comma fixture is a syntax error" {
+    provide { std.sys.Host } {
+        let pkg = read_fixture("tests/fixtures/json/package.json")?
+        assert check("tests/fixtures/json/package.json", pkg).len() == 0
+        let dup = read_fixture("tests/fixtures/json/duplicate-key.json")?
+        let dups = check("tests/fixtures/json/duplicate-key.json", dup)
+        assert dups.len() == 2
+        assert dups[0].rule_id == "json.duplicate-key"
+        assert dups[1].rule_id == "json.duplicate-key"
+        let comma = read_fixture("tests/fixtures/json/trailing-comma.json")?
+        let bad = check("tests/fixtures/json/trailing-comma.json", comma)
+        assert bad.len() == 1 && bad[0].rule_id == "json.syntax"
+        let ugly = read_fixture("tests/fixtures/json/unformatted.json")?
+        assert ids(check("tests/fixtures/json/unformatted.json", ugly)).contains("json.format")
+    }
+}

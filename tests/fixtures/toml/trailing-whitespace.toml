@@ -1,0 +1,3 @@
+name = "bcheck"   
+# comment with trailing space 
+ok = true

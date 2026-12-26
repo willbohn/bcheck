@@ -1,0 +1,267 @@
+/// TOML formatter and lint rules (`toml.syntax`, `toml.format`, `toml.trailing-whitespace`).
+namespace bcheck.toml_fmt
+
+priv fn fmt_options() -> toml.FmtOptions {
+    toml.FmtOptions {}
+}
+
+priv fn finding(
+    file: str,
+    rule_id: str,
+    severity: bcheck.diag.Severity,
+    source: str,
+    start: u64,
+    end: u64,
+    message: str,
+) -> bcheck.diag.Diagnostic {
+    bcheck.diag.Diagnostic {
+        file: file.clone(),
+        rule_id: rule_id.clone(),
+        severity,
+        span: bcheck.diag.Span.from_source(source, start, end),
+        message: message.clone(),
+        fix: .None,
+    }
+}
+
+priv fn first_diff(before: str, after: str) -> u64 {
+    let n = if before.len() < after.len() { before.len() } else { after.len() }
+    let i: u64 = 0
+    while i < n {
+        if before.byte(i) != after.byte(i) { return i }
+        i += 1
+    }
+    if before.len() != after.len() { n } else { 0 }
+}
+
+priv fn syntax_end(source: str, at: u64) -> u64 {
+    if at < source.len() { at + 1 } else { at }
+}
+
+/// Canonical comment-preserving TOML.
+pub fn format(text: str) -> str fails { toml.Error } {
+    toml.format_with(text, fmt_options())?
+}
+
+priv fn validate(text: str) fails { toml.Error } {
+    toml.check_bytes_with(text, .V1_1)?
+}
+
+priv fn syntax_finding(file: str, source: str, err: toml.Error) -> bcheck.diag.Diagnostic {
+    let span = bcheck.diag.Span.from_source(source, err.offset, syntax_end(source, err.offset))
+    bcheck.diag.Diagnostic {
+        file: file.clone(),
+        rule_id: "toml.syntax",
+        severity: .Error,
+        span: bcheck.diag.Span {
+            start: span.start,
+            end: span.end,
+            line: err.line,
+            col: err.col,
+            end_line: span.end_line,
+            end_col: span.end_col,
+        },
+        message: err.msg.clone(),
+        fix: .None,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Normal
+    Comment
+    Basic
+    Literal
+    MultiBasic
+    MultiLiteral
+}
+
+priv fn quote_run(bytes: [u8], i: u64, quote: u8) -> u64 {
+    let n: u64 = 0
+    let at = i
+    while at < bytes.len && bytes[at] == quote {
+        n += 1
+        at += 1
+    }
+    n
+}
+
+priv fn mark_multiline(bytes: [u8]) -> Vec<bool> {
+    let inside = Vec.filled(bytes.len, false)
+    let mode = Mode.Normal
+    let i: u64 = 0
+    while i < bytes.len {
+        match mode {
+            .Normal => {
+                let b = bytes[i]
+                if b == '#' {
+                    mode = .Comment
+                    i += 1
+                } else if b == '"' {
+                    let run = quote_run(bytes, i, '"')
+                    if run >= 3 {
+                        mode = .MultiBasic
+                        i += 3
+                    } else {
+                        mode = .Basic
+                        i += 1
+                    }
+                } else if b == '\'' {
+                    let run = quote_run(bytes, i, '\'')
+                    if run >= 3 {
+                        mode = .MultiLiteral
+                        i += 3
+                    } else {
+                        mode = .Literal
+                        i += 1
+                    }
+                } else {
+                    i += 1
+                }
+            },
+            .Comment => {
+                if bytes[i] == '\n' { mode = .Normal }
+                i += 1
+            },
+            .Basic => {
+                if bytes[i] == '\\' {
+                    i += 1
+                    if i < bytes.len { i += 1 }
+                } else {
+                    if bytes[i] == '"' { mode = .Normal }
+                    i += 1
+                }
+            },
+            .Literal => {
+                if bytes[i] == '\'' { mode = .Normal }
+                i += 1
+            },
+            .MultiBasic => {
+                if bytes[i] == '\\' {
+                    inside[i] = true
+                    i += 1
+                    if i < bytes.len {
+                        inside[i] = true
+                        i += 1
+                    }
+                } else if bytes[i] == '"' {
+                    let run = quote_run(bytes, i, '"')
+                    if run >= 3 {
+                        let extra = run - 3
+                        let k: u64 = 0
+                        while k < extra {
+                            inside[i] = true
+                            i += 1
+                            k += 1
+                        }
+                        i += 3
+                        mode = .Normal
+                    } else {
+                        let k: u64 = 0
+                        while k < run {
+                            inside[i] = true
+                            i += 1
+                            k += 1
+                        }
+                    }
+                } else {
+                    inside[i] = true
+                    i += 1
+                }
+            },
+            .MultiLiteral => {
+                if bytes[i] == '\'' {
+                    let run = quote_run(bytes, i, '\'')
+                    if run >= 3 {
+                        let extra = run - 3
+                        let k: u64 = 0
+                        while k < extra {
+                            inside[i] = true
+                            i += 1
+                            k += 1
+                        }
+                        i += 3
+                        mode = .Normal
+                    } else {
+                        let k: u64 = 0
+                        while k < run {
+                            inside[i] = true
+                            i += 1
+                            k += 1
+                        }
+                    }
+                } else {
+                    inside[i] = true
+                    i += 1
+                }
+            },
+        }
+    }
+    inside
+}
+
+priv fn trailing_whitespace(file: str, source: str) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let bytes: [u8] = source
+    let inside = mark_multiline(bytes)
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len {
+        let at_end = i == bytes.len
+        let at_nl = !at_end && bytes[i] == '\n'
+        if at_end || at_nl {
+            let line_end = i
+            if at_nl && line_end > line_start && bytes[line_end - 1] == '\r' {
+                line_end -= 1
+            }
+            let trim = line_end
+            while trim > line_start && (bytes[trim - 1] == ' ' || bytes[trim - 1] == '\t') {
+                trim -= 1
+            }
+            if trim < line_end && (trim >= inside.len() || !inside[trim]) {
+                diags.push(finding(
+                    file,
+                    "toml.trailing-whitespace",
+                    .Warning,
+                    source,
+                    trim,
+                    line_end,
+                    "trailing whitespace",
+                ))
+            }
+            line_start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    diags
+}
+
+/// Lint one TOML document. Format findings are emitted only after syntax succeeds.
+pub fn check(file: str, source: str) -> Vec<bcheck.diag.Diagnostic> {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let syntax_ok = try {
+        validate(source)?
+        true
+    } catch {
+        err => {
+            diags.push(syntax_finding(file, source, err))
+            false
+        },
+    }
+    if syntax_ok {
+        let formatted = try { format(source)? } catch {
+            err => {
+                diags.push(syntax_finding(file, source, err))
+                diags.append_move(trailing_whitespace(file, source))
+                return diags
+            },
+        }
+        if formatted != source {
+            let at = first_diff(source, formatted)
+            diags.push(finding(file, "toml.format", .Warning, source, at, syntax_end(source, at), "file differs from canonical formatted TOML"))
+        }
+    }
+    diags.append_move(trailing_whitespace(file, source))
+    diags
+}
