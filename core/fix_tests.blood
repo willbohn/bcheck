@@ -1,0 +1,48 @@
+namespace bcheck.fix
+
+test "apply non-overlapping edits in reverse order" {
+    let edits: Vec<bcheck.diag.TextEdit> = [
+        bcheck.diag.TextEdit { start: 0, end: 1, replacement: "A" },
+        bcheck.diag.TextEdit { start: 2, end: 3, replacement: "C" },
+    ]
+    assert apply("abc", edits)? == "AbC"
+}
+
+test "apply rejects overlapping edits" {
+    let edits: Vec<bcheck.diag.TextEdit> = [
+        bcheck.diag.TextEdit { start: 0, end: 2, replacement: "x" },
+        bcheck.diag.TextEdit { start: 1, end: 3, replacement: "y" },
+    ]
+    let failed = try {
+        let _ = apply("abcd", edits)?
+        false
+    } catch {
+        Error.Overlap { .. } => true,
+        Error.Invalid { .. } => false,
+    }
+    assert failed
+}
+
+test "apply rejects out of range edits without trapping" {
+    let edits: Vec<bcheck.diag.TextEdit> = [bcheck.diag.TextEdit { start: 0, end: 9, replacement: "x" }]
+    let failed = try {
+        let _ = apply("abc", edits)?
+        false
+    } catch {
+        Error.Invalid { .. } => true,
+        Error.Overlap { .. } => false,
+    }
+    assert failed
+}
+
+test "unified diff is empty when texts match" {
+    assert unified_diff("a.yml", "a\n", "a\n") == ""
+}
+
+test "unified diff shows replaced lines" {
+    let diff = unified_diff("a.yml", "one\ntwo\n", "one\nTWO\n")
+    assert diff.contains("--- a/a.yml\n")
+    assert diff.contains("+++ b/a.yml\n")
+    assert diff.contains("-two\n")
+    assert diff.contains("+TWO\n")
+}

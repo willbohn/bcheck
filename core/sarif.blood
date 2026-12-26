@@ -1,0 +1,179 @@
+/// SARIF 2.1.0 serializer for `bcheck check --format sarif`.
+namespace bcheck.sarif
+
+pub const SCHEMA: str = "https://json.schemastore.org/sarif-2.1.0.json"
+pub const VERSION: str = "2.1.0"
+pub const TOOL_NAME: str = "bcheck"
+
+@derive(std.Json)
+priv struct Message {
+    priv text: str
+}
+
+@derive(std.Json)
+priv struct ArtifactLocation {
+    priv uri: str
+}
+
+@derive(Copy, std.Json)
+priv struct Region {
+    @std.Json(rename: "startLine")
+    priv start_line: u64
+    @std.Json(rename: "startColumn")
+    priv start_column: u64
+    @std.Json(rename: "endLine")
+    priv end_line: u64
+    @std.Json(rename: "endColumn")
+    priv end_column: u64
+}
+
+@derive(std.Json)
+priv struct PhysicalLocation {
+    @std.Json(rename: "artifactLocation")
+    priv artifact_location: ArtifactLocation
+    @std.Json(rename: "region")
+    priv span: Region
+}
+
+@derive(std.Json)
+priv struct Location {
+    @std.Json(rename: "physicalLocation")
+    priv physical_location: PhysicalLocation
+}
+
+@derive(std.Json)
+priv struct Result {
+    @std.Json(rename: "ruleId")
+    priv rule_id: str
+    priv level: str
+    priv message: Message
+    priv locations: Vec<Location>
+}
+
+@derive(std.Json)
+priv struct ReportingDescriptor {
+    priv id: str
+    priv name: str
+    @std.Json(rename: "shortDescription")
+    priv short_description: Message
+    @std.Json(rename: "helpUri")
+    priv help_uri: str
+    @std.Json(rename: "defaultConfiguration")
+    priv default_configuration: DefaultConfiguration
+}
+
+@derive(std.Json)
+priv struct DefaultConfiguration {
+    priv level: str
+}
+
+@derive(std.Json)
+priv struct Driver {
+    priv name: str
+    priv version: str
+    priv rules: Vec<ReportingDescriptor>
+}
+
+@derive(std.Json)
+priv struct Tool {
+    priv driver: Driver
+}
+
+@derive(std.Json)
+priv struct Run {
+    priv tool: Tool
+    priv results: Vec<Result>
+}
+
+@derive(std.Json)
+priv struct Log {
+    @std.Json(rename: "$$schema")
+    priv schema: str
+    priv version: str
+    priv runs: Vec<Run>
+}
+
+priv fn descriptor(meta: bcheck.diag.RuleMeta) -> ReportingDescriptor {
+    ReportingDescriptor {
+        id: meta.id.clone(),
+        name: meta.name.clone(),
+        short_description: Message { text: meta.short_description.clone() },
+        help_uri: meta.help_uri.clone(),
+        default_configuration: DefaultConfiguration { level: meta.default_severity.label() },
+    }
+}
+
+priv fn fallback_rule(id: str, severity: bcheck.diag.Severity) -> bcheck.diag.RuleMeta {
+    bcheck.diag.RuleMeta {
+        id: id.clone(),
+        name: id.clone(),
+        short_description: id.clone(),
+        help_uri: "",
+        default_severity: severity,
+    }
+}
+
+priv fn find_rule(registry: Vec<bcheck.diag.RuleMeta>, id: str) -> Option<bcheck.diag.RuleMeta> {
+    for meta in registry {
+        if meta.id == id { return .Some(meta.clone()) }
+    }
+    .None
+}
+
+priv fn collect_rules(diags: Vec<bcheck.diag.Diagnostic>, registry: Vec<bcheck.diag.RuleMeta>) -> Vec<ReportingDescriptor> {
+    let seen = Set.new()
+    let rules: Vec<ReportingDescriptor> = []
+    for d in diags {
+        if seen.contains(d.rule_id.clone()) { continue }
+        seen.insert(d.rule_id.clone())
+        let meta = find_rule(registry, d.rule_id) ?? fallback_rule(d.rule_id, d.severity)
+        rules.push(descriptor(meta))
+    }
+    rules
+}
+
+priv fn result_of(d: bcheck.diag.Diagnostic) -> Result {
+    Result {
+        rule_id: d.rule_id.clone(),
+        level: d.severity.label(),
+        message: Message { text: d.message.clone() },
+        locations: [
+            Location {
+                physical_location: PhysicalLocation {
+                    artifact_location: ArtifactLocation { uri: d.file.clone() },
+                    span: Region {
+                        start_line: d.span.line,
+                        start_column: d.span.col,
+                        end_line: d.span.end_line,
+                        end_column: d.span.end_col,
+                    },
+                },
+            },
+        ],
+    }
+}
+
+/// Encode diagnostics as a SARIF 2.1.0 log.
+pub fn encode(tool_version: str, diags: Vec<bcheck.diag.Diagnostic>, registry: Vec<bcheck.diag.RuleMeta>) -> str {
+    let results: Vec<Result> = []
+    for d in diags {
+        results.push(result_of(d))
+    }
+    let log = Log {
+        schema: SCHEMA.clone(),
+        version: VERSION.clone(),
+        runs: [
+            Run {
+                tool: Tool {
+                    driver: Driver {
+                        name: TOOL_NAME.clone(),
+                        version: tool_version.clone(),
+                        rules: collect_rules(diags, registry),
+                    },
+                },
+                results,
+            },
+        ],
+    }
+    std.json.encode(log)
+}

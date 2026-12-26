@@ -1,0 +1,54 @@
+namespace bcheck
+
+test "help and version exit 0" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        assert run_args(["--help"]) == 0
+        assert run_args(["--version"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("bcheck")
+    }
+}
+
+test "unknown command exits 2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        assert run_args(["nope"]) == 2
+    }
+}
+
+test "unknown format exits 2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        assert run_args(["check", "--format", "xml"]) == 2
+    }
+}
+
+test "missing path exits 2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        assert run_args(["check", "definitely-missing-bcheck-path"]) == 2
+    }
+}
+
+test "check on a yaml file exits 0 with no findings" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bcheck-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("a.yml")?
+        std.sys.write_text(path, "a: 1\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", path.clone()]) == 0
+            assert run_args(["check", "--format", "compact", path.clone()]) == 0
+            assert run_args(["check", "--format", "json", path.clone()]) == 0
+            assert run_args(["fmt", "--check", path.clone()]) == 0
+            let sarif_code = run_args(["check", "--format", "sarif", path.clone()])
+            assert sarif_code == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"version\":\"2.1.0\"")
+            assert out.contains("\"name\":\"bcheck\"")
+        }
+    }
+}
+
+test "fmt rejects combined mode flags" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        assert run_args(["fmt", "--check", "--write"]) == 2
+    }
+}

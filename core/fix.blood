@@ -1,0 +1,219 @@
+/// Apply non-overlapping text edits and render a unified diff.
+namespace bcheck.fix
+
+/// Why an edit list could not be applied.
+@derive(Copy, Eq)
+pub enum Error {
+    Overlap { start: u64, end: u64 }
+    Invalid { start: u64, end: u64 }
+}
+
+priv fn invalid_edit(source: str, edit: bcheck.diag.TextEdit) -> bool {
+    if edit.start > edit.end { return true }
+    if edit.end > source.len() { return true }
+    if !source.is_char_boundary(edit.start) { return true }
+    if !source.is_char_boundary(edit.end) { return true }
+    false
+}
+
+priv fn overlaps(a: bcheck.diag.TextEdit, b: bcheck.diag.TextEdit) -> bool {
+    if a.start == a.end && b.start == b.end { return a.start == b.start }
+    a.start < b.end && b.start < a.end
+}
+
+priv fn cmp_edit(a: bcheck.diag.TextEdit, b: bcheck.diag.TextEdit) -> Ordering {
+    if a.start < b.start { return .Less }
+    if a.start > b.start { return .Greater }
+    if a.end < b.end { return .Less }
+    if a.end > b.end { return .Greater }
+    .Equal
+}
+
+/// Apply non-overlapping edits. Overlaps and out-of-range spans fail without trapping.
+pub fn apply(source: str, edits: Vec<bcheck.diag.TextEdit>) -> str fails { Error } {
+    let ordered = edits.clone()
+    ordered.sort_by { a, b => cmp_edit(a, b) }
+    for i in 0..ordered.len() {
+        if invalid_edit(source, ordered[i].clone()) {
+            fail .Invalid { start: ordered[i].start, end: ordered[i].end }
+        }
+        if i > 0 && overlaps(ordered[i - 1].clone(), ordered[i].clone()) {
+            fail .Overlap { start: ordered[i].start, end: ordered[i].end }
+        }
+    }
+    let out = source.clone()
+    let i = ordered.len()
+    while i > 0 {
+        i -= 1
+        let edit = ordered[i].clone()
+        let next = ""
+        next.push(out[0..edit.start])
+        next.push(edit.replacement)
+        next.push(out[edit.end..out.len()])
+        out = next
+    }
+    out
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    let lines = text.split("\n")
+    if text.ends_with("\n") && lines.len() > 0 {
+        let last = lines.len() - 1
+        if lines[last].is_empty() {
+            let trimmed: Vec<str> = []
+            for i in 0..last {
+                trimmed.push(lines[i].clone())
+            }
+            return trimmed
+        }
+    }
+    lines
+}
+
+priv fn lcs_table(a: Vec<str>, b: Vec<str>) -> Vec<Vec<u64>> {
+    let rows = a.len() + 1
+    let cols = b.len() + 1
+    let table: Vec<Vec<u64>> = []
+    for _ in 0..rows {
+        table.push(Vec.filled(cols, 0))
+    }
+    for i in 1..rows {
+        for j in 1..cols {
+            if a[i - 1] == b[j - 1] {
+                table[i][j] = table[i - 1][j - 1] + 1
+            } else {
+                let up = table[i - 1][j]
+                let left = table[i][j - 1]
+                table[i][j] = if up > left { up } else { left }
+            }
+        }
+    }
+    table
+}
+
+priv enum DiffOp {
+    Keep { line: str }
+    Del { line: str }
+    Ins { line: str }
+}
+
+priv fn diff_ops(a: Vec<str>, b: Vec<str>) -> Vec<DiffOp> {
+    let table = lcs_table(a, b)
+    let ops: Vec<DiffOp> = []
+    let i = a.len()
+    let j = b.len()
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && a[i - 1] == b[j - 1] {
+            ops.push(.Keep(a[i - 1].clone()))
+            i -= 1
+            j -= 1
+        } else {
+            let take_ins = j > 0 && (i == 0 || table[i][j - 1] >= table[i - 1][j])
+            if take_ins {
+                ops.push(.Ins(b[j - 1].clone()))
+                j -= 1
+            } else {
+                ops.push(.Del(a[i - 1].clone()))
+                i -= 1
+            }
+        }
+    }
+    let forward: Vec<DiffOp> = []
+    let k = ops.len()
+    while k > 0 {
+        k -= 1
+        forward.push(ops[k].clone())
+    }
+    forward
+}
+
+priv fn push_u64(mut out: str, n: u64) {
+    std.text.push_u64(mut out, n)
+}
+
+priv fn emit_hunk(mut out: str, ops: Vec<DiffOp>, start: u64, end: u64, old_line: u64, new_line: u64) {
+    let old_count: u64 = 0
+    let new_count: u64 = 0
+    for i in start..end {
+        match ops[i] {
+            .Keep(_) => {
+                old_count += 1
+                new_count += 1
+            },
+            .Del(_) => old_count += 1,
+            .Ins(_) => new_count += 1,
+        }
+    }
+    out.push("@@ -")
+    push_u64(mut out, old_line)
+    out.push(",")
+    push_u64(mut out, old_count)
+    out.push(" +")
+    push_u64(mut out, new_line)
+    out.push(",")
+    push_u64(mut out, new_count)
+    out.push(" @@\n")
+    for i in start..end {
+        match ops[i] {
+            .Keep(line) => {
+                out.push(" ")
+                out.push(line)
+                out.push("\n")
+            },
+            .Del(line) => {
+                out.push("-")
+                out.push(line)
+                out.push("\n")
+            },
+            .Ins(line) => {
+                out.push("+")
+                out.push(line)
+                out.push("\n")
+            },
+        }
+    }
+}
+
+/// Unified diff of `before` and `after` for `path`. Empty when the texts match.
+pub fn unified_diff(path: str, before: str, after: str) -> str {
+    if before == after { return "" }
+    let a = split_lines(before)
+    let b = split_lines(after)
+    let ops = diff_ops(a, b)
+    let out = "--- a/"
+    out.push(path)
+    out.push("\n+++ b/")
+    out.push(path)
+    out.push("\n")
+    let old_line: u64 = 1
+    let new_line: u64 = 1
+    let i: u64 = 0
+    while i < ops.len() {
+        if ops[i] is .Keep(_) {
+            match ops[i] {
+                .Keep(_) => {
+                    old_line += 1
+                    new_line += 1
+                },
+                .Del(_) => old_line += 1,
+                .Ins(_) => new_line += 1,
+            }
+            i += 1
+            continue
+        }
+        let hunk_old = old_line
+        let hunk_new = new_line
+        let start = i
+        while i < ops.len() && !(ops[i] is .Keep(_)) {
+            match ops[i] {
+                .Keep(_) => (),
+                .Del(_) => old_line += 1,
+                .Ins(_) => new_line += 1,
+            }
+            i += 1
+        }
+        emit_hunk(mut out, ops, start, i, hunk_old, hunk_new)
+    }
+    out
+}

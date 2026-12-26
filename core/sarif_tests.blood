@@ -1,0 +1,141 @@
+namespace bcheck.sarif
+
+@derive(std.Json)
+struct ProbeLog {
+    @std.Json(rename: "$$schema")
+    schema: str
+    version: str
+    runs: Vec<ProbeRun>
+}
+
+@derive(std.Json)
+struct ProbeRun {
+    tool: ProbeTool
+    results: Vec<ProbeResult>
+}
+
+@derive(std.Json)
+struct ProbeTool {
+    driver: ProbeDriver
+}
+
+@derive(std.Json)
+struct ProbeDriver {
+    name: str
+    version: str
+    rules: Vec<ProbeRule>
+}
+
+@derive(std.Json)
+struct ProbeRule {
+    id: str
+}
+
+@derive(std.Json)
+struct ProbeResult {
+    @std.Json(rename: "ruleId")
+    rule_id: str
+    level: str
+    message: ProbeMessage
+    locations: Vec<ProbeLocation>
+}
+
+@derive(std.Json)
+struct ProbeMessage {
+    text: str
+}
+
+@derive(std.Json)
+struct ProbeLocation {
+    @std.Json(rename: "physicalLocation")
+    physical_location: ProbePhysical
+}
+
+@derive(std.Json)
+struct ProbePhysical {
+    @std.Json(rename: "artifactLocation")
+    artifact_location: ProbeArtifact
+    @std.Json(rename: "region")
+    span: ProbeRegion
+}
+
+@derive(std.Json)
+struct ProbeArtifact {
+    uri: str
+}
+
+@derive(Copy, std.Json)
+struct ProbeRegion {
+    @std.Json(rename: "startLine")
+    start_line: u64
+    @std.Json(rename: "startColumn")
+    start_column: u64
+    @std.Json(rename: "endLine")
+    end_line: u64
+    @std.Json(rename: "endColumn")
+    end_column: u64
+}
+
+fn finding(rule: str, severity: bcheck.diag.Severity, message: str) -> bcheck.diag.Diagnostic {
+    bcheck.diag.Diagnostic {
+        file: "a.yml",
+        rule_id: rule.clone(),
+        severity,
+        span: bcheck.diag.Span.from_source("hi\n", 0, 1),
+        message: message.clone(),
+        fix: .None,
+    }
+}
+
+test "empty sarif log has schema, version, and driver" {
+    let diags: Vec<bcheck.diag.Diagnostic> = []
+    let registry: Vec<bcheck.diag.RuleMeta> = []
+    let text = encode("0.1.0", diags, registry)
+    let log: ProbeLog = std.json.decode(text)?
+    assert log.schema == SCHEMA
+    assert log.version == "2.1.0"
+    assert log.runs.len() == 1
+    assert log.runs[0].tool.driver.name == "bcheck"
+    assert log.runs[0].tool.driver.version == "0.1.0"
+    assert log.runs[0].results.len() == 0
+}
+
+test "sarif maps levels and 1-based region" {
+    let diags: Vec<bcheck.diag.Diagnostic> = [
+        finding("r.err", .Error, "e"),
+        finding("r.warn", .Warning, "w"),
+        finding("r.note", .Note, "n"),
+        finding("r.err", .Error, "again"),
+    ]
+    let registry: Vec<bcheck.diag.RuleMeta> = []
+    let text = encode("0.1.0", diags, registry)
+    let log: ProbeLog = std.json.decode(text)?
+    assert log.runs[0].results.len() == 4
+    assert log.runs[0].results[0].level == "error"
+    assert log.runs[0].results[1].level == "warning"
+    assert log.runs[0].results[2].level == "note"
+    assert log.runs[0].results[0].rule_id == "r.err"
+    assert log.runs[0].results[0].message.text == "e"
+    let span = log.runs[0].results[0].locations[0].physical_location.span
+    assert span.start_line == 1 && span.start_column == 1
+    assert span.end_line == 1 && span.end_column == 2
+    assert log.runs[0].results[0].locations[0].physical_location.artifact_location.uri == "a.yml"
+    assert log.runs[0].tool.driver.rules.len() == 3
+}
+
+test "sarif uses registry metadata when present" {
+    let registry: Vec<bcheck.diag.RuleMeta> = [
+        bcheck.diag.RuleMeta {
+            id: "r.err",
+            name: "Example",
+            short_description: "example rule",
+            help_uri: "https://example.invalid/r.err",
+            default_severity: .Error,
+        },
+    ]
+    let diags: Vec<bcheck.diag.Diagnostic> = [finding("r.err", .Error, "e")]
+    let text = encode("0.1.0", diags, registry)
+    assert text.contains("\"name\":\"Example\"")
+    assert text.contains("example rule")
+    assert text.contains("https://example.invalid/r.err")
+}

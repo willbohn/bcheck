@@ -1,0 +1,76 @@
+/// Optional `.bcheck.toml` loader. Missing files yield empty defaults.
+namespace bcheck
+
+/// Project settings loaded from `.bcheck.toml`.
+pub struct Config {
+    pub exclude: Vec<str>
+    pub disable: Vec<str>
+}
+
+/// Why a config file could not be loaded.
+pub enum ConfigError {
+    Io { path: str }
+    Parse { path: str, message: str }
+    Type { path: str, key: str }
+}
+
+/// Zero-config defaults used when `.bcheck.toml` is absent.
+pub fn Config.defaults() -> Config {
+    Config { exclude: [], disable: [] }
+}
+
+priv fn string_list(doc: toml.Value, key: str, path: str) -> Vec<str> fails { ConfigError } {
+    let items = doc.get_array(key) ?? return []
+    let out: Vec<str> = []
+    for item in items {
+        if item is .Str(v) {
+            out.push(v.clone())
+        } else {
+            fail .Type { path: path.clone(), key: key.clone() }
+        }
+    }
+    out
+}
+
+/// Parse `.bcheck.toml` text.
+pub fn Config.parse(text: str, path: str) -> Config fails { ConfigError } {
+    let doc = toml.parse(text) catch {
+        toml.Error { msg, .. } => fail .Parse { path: path.clone(), message: msg.clone() },
+    }
+    Config {
+        exclude: string_list(doc, "exclude", path)?,
+        disable: string_list(doc.get_table("check") ?? doc.clone(), "disable", path) ?? string_list(doc, "disable", path)?,
+    }
+}
+
+/// Load `path` when it exists; otherwise return defaults.
+pub fn Config.load(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail .Io { path: path.clone() },
+    }
+    if !present { return Config.defaults() }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail .Io { path: path.clone() },
+        std.Malformed { .. } => fail .Parse { path: path.clone(), message: "config is not valid UTF-8" },
+    }
+    Config.parse(text, path)?
+}
+
+/// Load `./.bcheck.toml` from the working directory.
+pub fn Config.load_cwd() -> Config needs { std.sys.Fs } fails { ConfigError } {
+    Config.load(".bcheck.toml")?
+}
+
+/// Drop findings whose rule id is disabled.
+pub fn Config.keep(cfg: Config, move diags: Vec<bcheck.diag.Diagnostic>) -> Vec<bcheck.diag.Diagnostic> {
+    if cfg.disable.is_empty() { return diags }
+    let out: Vec<bcheck.diag.Diagnostic> = []
+    for d in diags {
+        let disabled = false
+        for id in cfg.disable {
+            if id == d.rule_id { disabled = true }
+        }
+        if !disabled { out.push(d.clone()) }
+    }
+    out
+}
