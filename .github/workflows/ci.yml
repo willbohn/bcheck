@@ -54,6 +54,14 @@ jobs:
       - name: Dogfood Markdown check
         run: ./bcheck check README.md
 
+      - name: Dogfood repository check
+        run: ./bcheck check .
+
+      - name: Benchmark smoke
+        run: |
+          chmod +x bench/run.sh bench/gen_corpus.py bench/workload.sh
+          ./bench/run.sh --smoke
+
       - name: Smoke-test SARIF
         run: |
           ./bcheck --version

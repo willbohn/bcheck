@@ -1,29 +1,32 @@
 # bcheck
 
-Single-binary formatter and linter for YAML, TOML, JSON, Markdown, GitHub Actions, and Dockerfiles. The compiler and runtime are Blood; the shipped `bcheck` binary has no extra runtime dependencies.
+`bcheck` is a single-binary, zero-dependency formatter and linter written in Blood for JSON, TOML, YAML, Markdown, GitHub Actions workflows, and Dockerfiles, with SARIF 2.1.0 output.
 
-## Status
+## Build
 
-v0.1 is in progress. JSON, TOML, YAML, GitHub Actions, Markdown, and Dockerfile formatters, validators, and lint rules are implemented.
-
-## Install
-
-Blood `0.0.23` and Clang 16+ are required to build from source.
+Blood `0.0.23` and Clang 16+ are required.
 
 ```sh
-blood build bcheck.main -o ./bcheck
+blood build bcheck.main --release --opt 3 -o ./bcheck
 ```
 
-## Usage
+## Quickstart
 
 ```sh
-bcheck check [--format tty|compact|text|json|sarif] [--fix] [PATHS...]
-bcheck fmt [--check|--write|--diff] [PATHS...]
+bcheck check
+bcheck check --format compact src docs
+bcheck check --fix
+bcheck check --format json
+bcheck check --format sarif
+bcheck fmt --check
+bcheck fmt --write
 bcheck --version
 bcheck --help
 ```
 
-`PATHS` defaults to `.`. Discovery respects `.gitignore` and `.ignore`, skips `.git/`, and still enters `.github/` so workflow and action files are included.
+`PATHS` defaults to `.`. Discovery respects `.gitignore` and `.ignore`, skips `.git/`, and still enters `.github/`.
+
+`--format` accepts `tty`, `compact`, `text` (alias for `tty`), `json`, or `sarif`.
 
 Exit codes:
 
@@ -33,14 +36,113 @@ Exit codes:
 
 ## Config
 
-If `.bcheck.toml` is present in the working directory, `bcheck` reads:
+If `.bcheck.toml` is present in the working directory:
 
 ```toml
 exclude = ["vendor/**", "*.generated.json"]
-disable = ["yaml.example"]
+disable = ["yaml.truthy"]
 ```
 
-Missing config uses empty exclude and disable lists.
+Missing config uses empty exclude and disable lists. This repository excludes `testdata/**`, `tests/fixtures/**`, and `bench/.corpus/**`.
+
+## GitHub Actions
+
+```yaml
+- name: bcheck
+  run: ./bcheck check --format sarif . > bcheck.sarif
+- name: Upload SARIF
+  uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: bcheck.sarif
+```
+
+## Rules
+
+| Rule ID | Format | Fixable | Summary |
+| --- | --- | --- | --- |
+| `docker.apt-clean-lists` | Dockerfile | no | apt-get must remove /var/lib/apt/lists in the same RUN |
+| `docker.apt-no-recommends` | Dockerfile | no | apt-get install is missing --no-install-recommends |
+| `docker.format` | Dockerfile | yes | Dockerfile differs from formatted form |
+| `docker.lowercase-instruction` | Dockerfile | yes | Instruction keywords must be uppercase |
+| `docker.no-cd-in-run` | Dockerfile | no | RUN uses cd instead of WORKDIR |
+| `docker.pip-no-cache` | Dockerfile | no | pip install is missing --no-cache-dir |
+| `docker.prefer-copy` | Dockerfile | no | ADD used for a local non-archive source |
+| `docker.sudo` | Dockerfile | no | RUN uses sudo |
+| `docker.syntax` | Dockerfile | no | Malformed Dockerfile syntax or unterminated heredoc |
+| `docker.trailing-whitespace` | Dockerfile | yes | Trailing spaces or tabs |
+| `docker.unpinned-base` | Dockerfile | no | FROM image is unpinned or uses latest |
+| `gha.deprecated-command` | GitHub Actions | no | Deprecated workflow command in a run script |
+| `gha.invalid-needs` | GitHub Actions | no | Job needs an unknown job or forms a cycle |
+| `gha.missing-permissions` | GitHub Actions | no | Workflow or jobs omit a permissions block |
+| `gha.pull-request-target-checkout` | GitHub Actions | no | pull_request_target checks out untrusted PR head |
+| `gha.script-injection` | GitHub Actions | no | run script interpolates untrusted github.event input |
+| `gha.unpinned-action` | GitHub Actions | no | Third-party action is not pinned to a commit SHA |
+| `json.duplicate-key` | JSON | no | Duplicate keys in a JSON object |
+| `json.format` | JSON | yes | JSON differs from canonical pretty-printed form |
+| `json.syntax` | JSON | no | JSON syntax error |
+| `md.fenced-code-language` | Markdown | no | Fenced code block is missing a language tag |
+| `md.format` | Markdown | yes | Markdown differs from formatted form |
+| `md.heading-increment` | Markdown | no | Heading level increases by more than one |
+| `md.no-bare-url` | Markdown | no | Bare http or https URL in prose |
+| `md.no-multiple-blanks` | Markdown | yes | More than one consecutive blank line |
+| `md.no-trailing-spaces` | Markdown | yes | Trailing spaces or tabs |
+| `md.single-h1` | Markdown | no | More than one H1 heading in a file |
+| `toml.format` | TOML | yes | TOML differs from canonical formatted form |
+| `toml.syntax` | TOML | no | TOML syntax error |
+| `toml.trailing-whitespace` | TOML | yes | Trailing spaces or tabs |
+| `yaml.duplicate-key` | YAML | no | Duplicate keys in a YAML mapping |
+| `yaml.format` | YAML | yes | YAML differs from formatted form |
+| `yaml.syntax` | YAML | no | YAML syntax error |
+| `yaml.tab-indent` | YAML | no | Tab character used for indentation |
+| `yaml.trailing-whitespace` | YAML | yes | Trailing spaces or tabs |
+| `yaml.truthy` | YAML | no | Unquoted YAML 1.1 truthy plain scalar |
+
+## Benchmarks
+
+Measured on this VM with `./bench/run.sh --runs 7` after `blood build bcheck.main --release --opt 3 -o ./bcheck`.
+
+Hardware and OS: Ubuntu 24.04.5 LTS, Linux 6.12.120+ x86_64, Intel(R) Xeon(R) Processor, `nproc` = 4.
+
+Build: Blood 0.0.23. Release binary size: 2521432 bytes.
+
+Corpus: 240 files, 156431 bytes (40 each of JSON, TOML, YAML, Markdown, GitHub Actions workflows, and Dockerfiles; 20 clean and 20 dirty per format). Generated by `bench/gen_corpus.py` under `/tmp/bcheck-bench-corpus`. The harness asserts the clean subset exits 0 with empty diagnostics and the dirty subset exits 1 with non-empty diagnostics.
+
+Protocol: 1 warmup run, then 7 interleaved runs. Wall-clock milliseconds from `time.perf_counter`. Peak RSS from `/usr/bin/time -v`. Combined baseline time is the sequential sum of the installed tools below.
+
+Tools measured:
+
+- `bcheck` 0.1.0
+- Prettier 3.10.3 (JSON)
+- taplo 0.9.3 (TOML)
+- yamllint 1.33.0 (YAML)
+- markdownlint-cli2 v0.25.0 / markdownlint v0.42.2 (Markdown)
+- actionlint 1.7.7 (GitHub Actions)
+- hadolint 2.12.0 (Dockerfiles)
+
+| Workload | Median wall | Min–max wall | Median peak RSS | Min–max peak RSS |
+| --- | --- | --- | --- | --- |
+| `bcheck check` mixed corpus | 19 ms | 18–20 ms | 4144 kB | 4116–4232 kB |
+| combined baseline toolchain | 959 ms | 932–1047 ms | 105904 kB | 103496–106468 kB |
+| `bcheck` JSON | 16 ms | 15–17 ms | 3992 kB | 3892–4108 kB |
+| Prettier JSON | 282 ms | 274–296 ms | 82532 kB | 82036–82588 kB |
+| `bcheck` TOML | 16 ms | 15–19 ms | 4028 kB | 4004–4108 kB |
+| taplo TOML | 22 ms | 21–25 ms | 9496 kB | 9224–9668 kB |
+| `bcheck` YAML | 18 ms | 17–21 ms | 4008 kB | 3984–4028 kB |
+| yamllint YAML | 234 ms | 224–291 ms | 17016 kB | 17004–17172 kB |
+| `bcheck` Markdown | 18 ms | 16–19 ms | 4016 kB | 4004–4104 kB |
+| markdownlint-cli2 Markdown | 394 ms | 370–429 ms | 104816 kB | 102376–107792 kB |
+| `bcheck` GitHub Actions | 18 ms | 17–19 ms | 4000 kB | 3972–4028 kB |
+| actionlint GitHub Actions | 24 ms | 23–25 ms | 9396 kB | 9256–9896 kB |
+| `bcheck` Dockerfiles | 17 ms | 16–20 ms | 3988 kB | 3896–4104 kB |
+| hadolint Dockerfiles | 127 ms | 115–130 ms | 35200 kB | 34560–36864 kB |
+
+Reproduce:
+
+```sh
+./bench/run.sh --runs 7
+```
+
+CI runs `./bench/run.sh --smoke`, which generates the corpus, verifies clean/dirty behavior, and times one `bcheck` pass. Missing baseline tools are skipped and named in the harness output.
 
 ## License
 

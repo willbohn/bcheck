@@ -4,12 +4,35 @@ priv fn cli_lock() -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.lock_path("/tmp/bcheck-cli-cwd-config")?
 }
 
+priv fn take_cwd_config() -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !(std.sys.Fs.exists(".bcheck.toml")?) { return .None }
+    let text = std.sys.Fs.read_text(".bcheck.toml")?
+    std.sys.Fs.remove(".bcheck.toml")?
+    .Some(text)
+}
+
+priv fn restore_cwd_config(saved: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if saved is .Some(text) {
+        std.sys.write_text(".bcheck.toml", text)?
+    } else if std.sys.Fs.exists(".bcheck.toml")? {
+        std.sys.Fs.remove(".bcheck.toml")?
+    }
+}
+
 test "help and version exit 0" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         assert run_args(["--help"]) == 0
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("bcheck")
+        assert help.contains("check")
+        assert help.contains("fmt")
+        std.sys.Stdio.Capture.clear_stdout()
         assert run_args(["--version"]) == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("bcheck")
+        assert out == "bcheck 0.1.0\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_args(["-V"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "bcheck 0.1.0\n"
     }
 }
 
@@ -65,17 +88,15 @@ test "wrong-typed config keys exit 2" {
     provide { std.sys.Host } {
         let lock = cli_lock()?
         defer std.sys.Fs.Lock.release(move lock)
-        let had = std.sys.Fs.exists(".bcheck.toml")?
-        if !had {
-            std.sys.write_text(".bcheck.toml", "exclude = \"vendor/**\"\n")?
-            defer std.sys.Fs.remove(".bcheck.toml")?
-            provide { std.sys.Stdio.Capture } {
-                assert run_args(["check", "README.md"]) == 2
-            }
-            std.sys.write_text(".bcheck.toml", "disable = \"yaml.x\"\n")?
-            provide { std.sys.Stdio.Capture } {
-                assert run_args(["check", "README.md"]) == 2
-            }
+        let saved = take_cwd_config()?
+        defer restore_cwd_config(saved)?
+        std.sys.write_text(".bcheck.toml", "exclude = \"vendor/**\"\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "README.md"]) == 2
+        }
+        std.sys.write_text(".bcheck.toml", "disable = \"yaml.x\"\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "README.md"]) == 2
         }
     }
 }
@@ -209,13 +230,11 @@ test "disable filters md.heading-increment" {
     provide { std.sys.Host } {
         let lock = cli_lock()?
         defer std.sys.Fs.Lock.release(move lock)
-        let had = std.sys.Fs.exists(".bcheck.toml")?
-        if !had {
-            std.sys.write_text(".bcheck.toml", "disable = [\"md.heading-increment\"]\n")?
-            defer std.sys.Fs.remove(".bcheck.toml")?
-            provide { std.sys.Stdio.Capture } {
-                assert run_args(["check", "testdata/markdown/heading-increment.md"]) == 0
-            }
+        let saved = take_cwd_config()?
+        defer restore_cwd_config(saved)?
+        std.sys.write_text(".bcheck.toml", "disable = [\"md.heading-increment\"]\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "testdata/markdown/heading-increment.md"]) == 0
         }
     }
 }
@@ -224,13 +243,11 @@ test "check disable filters json.duplicate-key" {
     provide { std.sys.Host } {
         let lock = cli_lock()?
         defer std.sys.Fs.Lock.release(move lock)
-        let had = std.sys.Fs.exists(".bcheck.toml")?
-        if !had {
-            std.sys.write_text(".bcheck.toml", "disable = [\"json.duplicate-key\"]\n")?
-            defer std.sys.Fs.remove(".bcheck.toml")?
-            provide { std.sys.Stdio.Capture } {
-                assert run_args(["check", "tests/fixtures/json/duplicate-key.json"]) == 0
-            }
+        let saved = take_cwd_config()?
+        defer restore_cwd_config(saved)?
+        std.sys.write_text(".bcheck.toml", "disable = [\"json.duplicate-key\"]\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "tests/fixtures/json/duplicate-key.json"]) == 0
         }
     }
 }
@@ -381,13 +398,11 @@ test "disable filters docker.unpinned-base" {
     provide { std.sys.Host } {
         let lock = cli_lock()?
         defer std.sys.Fs.Lock.release(move lock)
-        let had = std.sys.Fs.exists(".bcheck.toml")?
-        if !had {
-            std.sys.write_text(".bcheck.toml", "disable = [\"docker.unpinned-base\"]\n")?
-            defer std.sys.Fs.remove(".bcheck.toml")?
-            provide { std.sys.Stdio.Capture } {
-                assert run_args(["check", "testdata/dockerfile/unpinned.Dockerfile"]) == 0
-            }
+        let saved = take_cwd_config()?
+        defer restore_cwd_config(saved)?
+        std.sys.write_text(".bcheck.toml", "disable = [\"docker.unpinned-base\"]\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "testdata/dockerfile/unpinned.Dockerfile"]) == 0
         }
     }
 }
@@ -396,16 +411,14 @@ test "exclude skips json fixtures" {
     provide { std.sys.Host } {
         let lock = cli_lock()?
         defer std.sys.Fs.Lock.release(move lock)
-        let had = std.sys.Fs.exists(".bcheck.toml")?
-        if !had {
-            std.sys.write_text(".bcheck.toml", "exclude = [\"duplicate-key.json\"]\n")?
-            defer std.sys.Fs.remove(".bcheck.toml")?
-            provide { std.sys.Stdio.Capture } {
-                assert run_args(["check", "tests/fixtures/json"]) == 1
-                let out = std.sys.Stdio.Capture.stdout_text()?
-                assert !out.contains("duplicate-key.json")
-                assert out.contains("trailing-comma.json")
-            }
+        let saved = take_cwd_config()?
+        defer restore_cwd_config(saved)?
+        std.sys.write_text(".bcheck.toml", "exclude = [\"duplicate-key.json\"]\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["check", "tests/fixtures/json"]) == 1
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert !out.contains("duplicate-key.json")
+            assert out.contains("trailing-comma.json")
         }
     }
 }
